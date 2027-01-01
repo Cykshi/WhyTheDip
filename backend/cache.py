@@ -42,11 +42,16 @@ DEX_INTERVAL_TTL_SECONDS: dict[str, int] = {
 }
 
 NAMESPACE_TTL_SECONDS: dict[str, int] = {
-    "dossier": 86400,   # 24 hours
-    "catalyst": 21600,  # 6 hours
-    "search": 600,      # 10 minutes
-    "dex_meta": 3600,   # 1 hour
-    "candles": 300,     # fallback if interval not provided
+    "dossier": 86400,      # 24 hours
+    "catalyst": 21600,     # 6 hours
+    "corp_actions": 86400, # 24 hours
+    "fx": 21600,           # 6 hours
+    "news": 600,           # 10 minutes
+    "search": 600,         # 10 minutes
+    "dex_meta": 3600,      # 1 hour
+    "home": 300,           # 5 minutes
+    "quotes": 180,         # 3 minutes
+    "candles": 300,        # fallback if interval not provided
 }
 
 
@@ -96,6 +101,15 @@ def init_cache() -> None:
                 payload TEXT NOT NULL,
                 fetched_at REAL NOT NULL,
                 PRIMARY KEY (symbol, interval)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS catalyst_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                fetched_at REAL NOT NULL
             )
             """
         )
@@ -192,6 +206,51 @@ def get_cached(
         ttl_seconds=get_ttl_seconds(norm_interval, is_dex=is_dex),
         allow_stale=allow_stale,
     )
+
+
+def get_catalyst_cached(
+    cache_key: str,
+    *,
+    ttl_seconds: int,
+    allow_stale: bool = False,
+) -> Optional[tuple[Any, float]]:
+    """Fetch cached catalyst payload from dedicated catalyst_cache table."""
+    _ensure_ready()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT payload, fetched_at FROM catalyst_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+    if not row:
+        return None
+    payload_str, fetched_at = row
+    age = time.time() - float(fetched_at)
+    if not allow_stale and age > ttl_seconds:
+        return None
+    try:
+        return json.loads(payload_str), float(fetched_at)
+    except json.JSONDecodeError:
+        return None
+
+
+def set_catalyst_cached(cache_key: str, payload: Any) -> float:
+    """Persist catalyst payload in dedicated catalyst_cache table."""
+    _ensure_ready()
+    now = time.time()
+    payload_str = json.dumps(payload, separators=(",", ":"))
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO catalyst_cache (cache_key, payload, fetched_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                payload = excluded.payload,
+                fetched_at = excluded.fetched_at
+            """,
+            (cache_key, payload_str, now),
+        )
+        conn.commit()
+    return now
 
 
 def set_cached(symbol: str, interval: str, payload: dict[str, Any]) -> float:

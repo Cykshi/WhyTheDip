@@ -10,7 +10,8 @@ import {
   Wallet,
   X,
 } from 'lucide-react'
-import { formatMoney, formatPct, formatPrice } from '../api/client'
+import { formatPct } from '../api/client'
+import { useCurrency } from '../context/CurrencyContext'
 import {
   REASON_TAGS,
   type CandleData,
@@ -66,6 +67,7 @@ export function BarReplayControls({
   onLogClosedToWallet,
   onDismissClosedResult,
 }: BarReplayControlsProps) {
+  const { formatMoney } = useCurrency()
   const defaultAmt = currency === '₹' ? '2000' : '50'
   const [buyAmount, setBuyAmount] = useState<string>(defaultAmt)
   const [logTag, setLogTag] = useState<ReasonTag>('Bought the dip')
@@ -76,7 +78,6 @@ export function BarReplayControls({
   const canStepBack = currentIndex !== null && currentIndex > 15
   const canStepNext = currentIndex !== null && currentIndex < totalBars - 1
 
-  // Live unrealized P&L & drawdown while holding in replay
   let unrealizedPnL = 0
   let unrealizedPct = 0
   let maxDrawdownPct = 0
@@ -89,34 +90,35 @@ export function BarReplayControls({
   }
 
   return (
-    <div className="border-t border-amber-400/30 bg-[#0B1528]/95 backdrop-blur-md px-3.5 py-2.5 space-y-2.5 shrink-0">
-      {/* Main Replay Transport Row */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-amber-500/15 border border-amber-400/35 text-[10px] font-num font-bold uppercase tracking-wider text-amber-300">
-            Blind Replay
+    <div className="rounded-[18px] bg-[#0D1322]/90 backdrop-blur-md border border-white/[0.10] p-3.5 space-y-3 shrink-0 shadow-xl">
+      {/* Row 1: Playback Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 pr-1">
+            <span className="w-2 h-2 rounded-full bg-amber-400" />
+            Practice Replay
           </span>
 
           <button
             type="button"
             onClick={onTogglePickCutoff}
-            className={`interactive-lift inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium ${
+            className={`inline-flex items-center gap-1.5 px-3 h-8 rounded-full text-xs font-medium border transition-all ${
               isPickingCutoff
-                ? 'surface-glow-amber text-amber-200'
-                : 'surface-inset text-[#E6EEF9] hover:border-amber-400/40'
+                ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                : 'bg-white/[0.04] border-white/[0.08] text-[#CBD5E1] hover:bg-white/[0.08] hover:text-white'
             }`}
           >
-            <Crosshair className="w-3.5 h-3.5 text-amber-400" />
-            <span>{isPickingCutoff ? 'Click Any Candle…' : 'Pick Cutoff Candle'}</span>
+            <Crosshair className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>{isPickingCutoff ? 'Click a candle…' : 'Pick Start'}</span>
           </button>
 
           <button
             type="button"
             onClick={onRandomBlindDate}
-            className="surface-inset interactive-lift inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium text-[#E6EEF9] hover:border-amber-400/40"
+            className="inline-flex items-center gap-1.5 px-3 h-8 rounded-full text-xs font-medium bg-white/[0.04] border border-white/[0.08] text-[#CBD5E1] hover:bg-white/[0.08] hover:text-white transition-all"
           >
-            <Shuffle className="w-3.5 h-3.5 text-amber-400" />
-            <span>Random Blind Date</span>
+            <Shuffle className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>Random Date</span>
           </button>
         </div>
 
@@ -126,10 +128,10 @@ export function BarReplayControls({
               type="button"
               onClick={onStepBack}
               disabled={!canStepBack}
-              title="Step Back 1 bar"
-              className="surface-inset interactive-lift px-2 py-1 rounded-lg hover:border-sky-400/35 text-xs text-[#E6EEF9] inline-flex items-center gap-1 disabled:opacity-40"
+              title="Step back 1 bar"
+              className="px-2.5 h-8 rounded-full bg-white/[0.04] border border-white/[0.08] hover:bg-white/[0.09] text-xs text-[#CBD5E1] hover:text-white inline-flex items-center gap-1 disabled:opacity-35 transition-colors"
             >
-              <SkipBack className="w-3.5 h-3.5" />
+              <SkipBack className="w-3.5 h-3.5" strokeWidth={1.75} />
               <span className="hidden sm:inline">Back</span>
             </button>
 
@@ -137,16 +139,16 @@ export function BarReplayControls({
               type="button"
               onClick={onTogglePlay}
               disabled={!canStepNext && !isPlaying}
-              className="interactive-lift px-3 py-1 rounded-lg bg-gradient-to-b from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-[#070D1A] font-semibold text-xs inline-flex items-center gap-1.5 disabled:opacity-40 shadow-md"
+              className="px-4 h-8 rounded-full bg-white text-[#070B14] hover:bg-slate-100 font-semibold text-xs inline-flex items-center gap-1.5 disabled:opacity-35 transition-colors"
             >
               {isPlaying ? (
                 <>
-                  <Pause className="w-3.5 h-3.5 fill-current" />
+                  <Pause className="w-3.5 h-3.5 fill-current" strokeWidth={1.75} />
                   Pause
                 </>
               ) : (
                 <>
-                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <Play className="w-3.5 h-3.5 fill-current" strokeWidth={1.75} />
                   Play
                 </>
               )}
@@ -157,67 +159,70 @@ export function BarReplayControls({
               onClick={onStepNext}
               disabled={!canStepNext}
               title="Reveal next candle"
-              className="surface-inset interactive-lift px-2.5 py-1 rounded-lg hover:border-emerald-400/40 text-xs text-[#E6EEF9] inline-flex items-center gap-1 disabled:opacity-40"
+              className="px-3 h-8 rounded-full bg-white/[0.04] border border-white/[0.08] hover:bg-white/[0.09] text-xs text-[#CBD5E1] hover:text-white inline-flex items-center gap-1 disabled:opacity-35 transition-colors"
             >
-              <span>Step Next</span>
-              <SkipForward className="w-3.5 h-3.5" />
+              <span>Next</span>
+              <SkipForward className="w-3.5 h-3.5" strokeWidth={1.75} />
             </button>
 
-            <div className="surface-inset inline-flex items-center rounded-lg p-0.5 ml-1">
+            <div className="glass-inset inline-flex items-center p-0.5 rounded-full gap-0.5 ml-1">
               {([1, 2, 4] as ReplaySpeed[]).map((spd) => (
                 <button
                   key={spd}
                   type="button"
                   onClick={() => onChangeSpeed(spd)}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-num font-semibold transition-all duration-150 ${
+                  className={`px-2.5 h-7 rounded-full text-[11px] tabular-nums transition-all ${
                     speed === spd
-                      ? 'surface-pill-active'
-                      : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
+                      ? 'glass-pill-active'
+                      : 'text-[#94A3B8] hover:text-white'
                   }`}
                 >
-                  {spd}x
+                  {spd}×
                 </button>
               ))}
             </div>
 
-            <span className="surface-inset font-num text-[11px] text-[#8DA2C0] px-2 py-0.5 rounded-lg">
-              Bar <strong className="text-[#E6EEF9]">{currentIndex + 1}</strong> / {totalBars}
+            <span className="text-xs text-[#94A3B8] pl-1.5 tabular-nums">
+              Bar <strong className="text-white">{currentIndex + 1}</strong> / {totalBars}
             </span>
           </div>
         ) : (
-          <span className="text-xs text-[#8DA2C0]">
-            Choose a cutoff candle or click <strong className="text-amber-300">Random Blind Date</strong> to hide future bars.
+          <span className="text-xs text-[#94A3B8]">
+            Click a starting candle or try a Random Date to hide future bars
           </span>
         )}
 
         <button
           type="button"
           onClick={onExitReplay}
-          className="interactive-lift inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 border border-rose-400/35 text-xs font-medium text-rose-200"
+          className="inline-flex items-center gap-1 px-3 h-8 rounded-full bg-rose-500/12 hover:bg-rose-500/20 border border-rose-400/25 text-xs font-medium text-rose-300 transition-colors"
         >
-          <X className="w-3.5 h-3.5" />
-          Exit Replay
+          <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+          Exit
         </button>
       </div>
 
-      {/* Row 2: In-Replay Decision Simulator */}
+      {/* Row 2: In-Replay Play Money Trade Simulator */}
       {currentIndex !== null && edgeBar && (
-        <div className="pt-2 border-t border-blue-400/15 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="pt-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
           {!openPosition ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] text-[#8DA2C0]">
-                Practice decision at edge ({formatPrice(edgeBar.close, currency)}):
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs text-[#94A3B8] tabular-nums">
+                Current bar price:{' '}
+                <strong className="text-white">
+                  {formatMoney(edgeBar.close, currency)}
+                </strong>
               </span>
-              <div className="surface-inset inline-flex items-center rounded-lg px-2 h-7">
-                <span className="font-num text-[11px] text-[#6F86AA] mr-1">{currency}</span>
+              <div className="inline-flex items-center bg-black/35 border border-white/[0.10] focus-within:border-white/[0.25] rounded-full px-3 h-8">
+                <span className="text-xs text-[#64748B] mr-1">{currency}</span>
                 <input
                   type="number"
                   min="1"
                   step="any"
                   value={buyAmount}
                   onChange={(e) => setBuyAmount(e.target.value)}
-                  aria-label="Replay simulated buy amount"
-                  className="bg-transparent w-20 text-xs font-num font-semibold text-[#E6EEF9] focus:outline-none"
+                  aria-label="Play money buy amount"
+                  className="bg-transparent w-20 text-xs text-white tabular-nums focus:outline-none"
                 />
               </div>
               <button
@@ -227,104 +232,104 @@ export function BarReplayControls({
                   onSimulateBuy(parsedBuyAmount)
                   setShowLogForm(false)
                 }}
-                className="interactive-lift px-3 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-xs font-semibold text-[#10B981] disabled:opacity-40"
+                className="px-4 h-8 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-xs font-semibold text-emerald-200 disabled:opacity-35 transition-colors tabular-nums"
               >
-                Simulate Buy {currency}
+                Buy {currency}
                 {Number.isFinite(parsedBuyAmount) && parsedBuyAmount > 0
                   ? parsedBuyAmount.toLocaleString(currency === '₹' ? 'en-IN' : 'en-US')
-                  : defaultAmt}
+                  : defaultAmt}{' '}
+                Play Money
               </button>
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-3 w-full">
-              <div className="flex flex-wrap items-center gap-3 text-xs font-num">
-                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 font-semibold">
-                  HOLDING {formatMoney(openPosition.amount, currency)} @{' '}
-                  {formatPrice(openPosition.entryPrice, currency)}
+              <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
+                <span className="text-amber-300 font-medium">
+                  Bought {formatMoney(openPosition.amount, currency)} at{' '}
+                  {formatMoney(openPosition.entryPrice, currency)}
                 </span>
                 <span>
-                  <span className="text-[#8DA2C0] mr-1">Unrealized:</span>
+                  <span className="text-[#64748B] mr-1.5">Now</span>
                   <strong
-                    className={unrealizedPnL >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'}
+                    className={
+                      unrealizedPnL >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    }
                   >
-                    {formatMoney(unrealizedPnL, currency, true)} ({formatPct(unrealizedPct)})
+                    {formatMoney(unrealizedPnL, currency, { signed: true })} (
+                    {formatPct(unrealizedPct)})
                   </strong>
                 </span>
                 <span>
-                  <span className="text-[#8DA2C0] mr-1">Max Drawdown:</span>
-                  <strong className="text-[#F43F5E]">{formatPct(maxDrawdownPct)}</strong>
+                  <span className="text-[#64748B] mr-1.5">Worst Dip</span>
+                  <strong className="text-rose-400">{formatPct(maxDrawdownPct)}</strong>
                 </span>
               </div>
 
               <button
                 type="button"
                 onClick={onClosePosition}
-                className="interactive-lift px-3 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-xs font-semibold text-rose-200"
+                className="px-4 h-8 rounded-full bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/35 text-xs font-semibold text-rose-200 transition-colors"
               >
-                Close Simulated Position
+                Close Trade
               </button>
             </div>
           )}
 
           {closedResult && !openPosition && (
-            <div
-              className={`w-full rounded-xl p-2.5 space-y-2 ${
-                closedResult.profitLoss >= 0 ? 'surface-glow-bull' : 'surface-glow-bear'
-              }`}
-            >
+            <div className="w-full pt-3 border-t border-white/[0.07] space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex flex-wrap items-center gap-2 font-num">
-                  <span className="text-[#8DA2C0]">Closed Replay:</span>
+                <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                  <span className="text-[#94A3B8]">Trade closed:</span>
                   <span
-                    className={`font-bold ${
-                      closedResult.profitLoss >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
+                    className={`font-semibold ${
+                      closedResult.profitLoss >= 0 ? 'text-emerald-400' : 'text-rose-400'
                     }`}
                   >
-                    {formatMoney(closedResult.profitLoss, currency, true)} (
+                    {formatMoney(closedResult.profitLoss, currency, { signed: true })} (
                     {formatPct(closedResult.returnPct)})
                   </span>
-                  <span className="text-[#8DA2C0]">
-                    · Max DD {formatPct(closedResult.maxDrawdownPct)}
+                  <span className="text-[#64748B]">
+                    · Biggest dip {formatPct(closedResult.maxDrawdownPct)}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   {closedResult.loggedToWallet ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-[#10B981] font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      Logged to Practice Journal
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      Saved to Journal
                     </span>
                   ) : (
                     <button
                       type="button"
                       onClick={() => setShowLogForm((v) => !v)}
-                      className="interactive-lift inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-[11px] font-semibold text-[#10B981]"
+                      className="inline-flex items-center gap-1.5 px-3 h-7 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-xs font-medium text-emerald-300 transition-colors"
                     >
-                      <Wallet className="w-3 h-3" />
-                      Log to Practice Wallet &amp; Journal
+                      <Wallet className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      Save to Journal
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={onDismissClosedResult}
-                    className="text-[#8DA2C0] hover:text-[#E6EEF9] p-0.5"
-                    title="Dismiss recap"
+                    className="text-[#64748B] hover:text-white p-1"
+                    title="Dismiss summary"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3.5 h-3.5" strokeWidth={1.75} />
                   </button>
                 </div>
               </div>
 
               {showLogForm && !closedResult.loggedToWallet && (
-                <div className="pt-2 border-t border-blue-400/15 flex flex-wrap items-center gap-2">
+                <div className="pt-2 flex flex-wrap items-center gap-2">
                   <select
                     value={logTag}
                     onChange={(e) => setLogTag(e.target.value as ReasonTag)}
-                    aria-label="Select reason tag"
-                    className="bg-[#091122] border border-blue-400/25 rounded-lg px-2 py-1 text-xs text-[#E6EEF9] focus:outline-none focus:border-sky-400/60"
+                    aria-label="Why did you take this trade"
+                    className="bg-black/40 border border-white/[0.12] focus:border-white/[0.25] rounded-full px-3 h-8 text-xs text-white focus:outline-none"
                   >
                     {REASON_TAGS.map((tag) => (
-                      <option key={tag} value={tag}>
+                      <option key={tag} value={tag} className="bg-[#0D1322]">
                         {tag}
                       </option>
                     ))}
@@ -333,9 +338,9 @@ export function BarReplayControls({
                     type="text"
                     value={logNote}
                     onChange={(e) => setLogNote(e.target.value)}
-                    placeholder="Optional 1-line note (what you noticed)…"
+                    placeholder="Optional quick note about what you noticed…"
                     maxLength={120}
-                    className="flex-1 min-w-[180px] bg-[#091122] border border-blue-400/25 rounded-lg px-2.5 py-1 text-xs text-[#E6EEF9] placeholder:text-[#6F86AA] focus:outline-none focus:border-sky-400/60"
+                    className="flex-1 min-w-[180px] bg-black/40 border border-white/[0.12] focus:border-white/[0.25] rounded-full px-3.5 h-8 text-xs text-white placeholder:text-[#64748B] focus:outline-none"
                   />
                   <button
                     type="button"
@@ -344,9 +349,9 @@ export function BarReplayControls({
                       setShowLogForm(false)
                       setLogNote('')
                     }}
-                    className="surface-pill-active px-3 py-1 rounded-lg text-xs font-semibold"
+                    className="px-4 h-8 rounded-full bg-white text-[#070B14] text-xs font-semibold hover:bg-slate-100 transition-colors"
                   >
-                    Save Trade
+                    Save
                   </button>
                 </div>
               )}

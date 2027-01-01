@@ -1,28 +1,39 @@
 import { useEffect, useMemo, useState } from 'react'
-import {
-  ArrowDownRight,
-  ArrowUpRight,
-  MousePointerClick,
-  ShieldAlert,
-  Trophy,
-  X,
-} from 'lucide-react'
+import { ArrowDownRight, ArrowUpRight, Eye, EyeOff } from 'lucide-react'
 import {
   formatCandleTimestamp,
-  formatMoney,
   formatPct,
-  formatPrice,
   formatShares,
   formatShortDate,
   runWhatIf,
 } from '../api/client'
-import type { CandleData, EquityPoint, IntervalKey, RangeKey, WhatIfResponse } from '../types'
+import {
+  formatValueInCurrency,
+  getCurrencyMeta,
+  useCurrency,
+} from '../context/CurrencyContext'
+import { getAssetQuantityUnit } from '../storage/practiceWallet'
+import {
+  formatShortDate as formatLagShortDate,
+  formatUnixToIsoDate,
+  isIndiaDelayed,
+} from '../utils/dateLabels'
+import type {
+  CandleData,
+  CurrencyCode,
+  EquityPoint,
+  IntervalKey,
+  RangeKey,
+  WhatIfResponse,
+} from '../types'
 
 interface WhatIfSimulatorProps {
   symbol: string
   interval: IntervalKey
   activeRange?: RangeKey | null
   currency: string
+  asOfDate?: string | null
+  isDelayed30d?: boolean
   entryCandle: CandleData
   amountInput: string
   onAmountInputChange: (val: string) => void
@@ -33,14 +44,14 @@ interface WhatIfSimulatorProps {
 function EquityCurveChart({
   curve,
   initialAmount,
-  currency,
+  displayCode,
   interval,
   peakDate,
   worstDate,
 }: {
   curve: EquityPoint[]
   initialAmount: number
-  currency: string
+  displayCode: CurrencyCode
   interval: IntervalKey
   peakDate: number
   worstDate: number
@@ -49,8 +60,8 @@ function EquityCurveChart({
 
   const layout = useMemo(() => {
     const w = 320
-    const h = 112
-    const padX = 8
+    const h = 116
+    const padX = 6
     const padY = 12
     if (curve.length === 0) return null
 
@@ -103,24 +114,20 @@ function EquityCurveChart({
 
   const activePoint =
     hoverIdx !== null && layout.pts[hoverIdx] ? layout.pts[hoverIdx] : null
-  const stroke = layout.isProfit ? '#10B981' : '#F43F5E'
+  const stroke = layout.isProfit ? '#34D399' : '#FB7185'
 
   return (
-    <div className="surface-inset rounded-xl p-3">
-      <div className="flex items-center justify-between mb-1.5">
-        <span className="text-[10px] uppercase tracking-wider text-[#6F86AA]">
-          Simulated Equity Curve
-        </span>
+    <div className="rounded-[18px] bg-white/[0.025] border border-white/[0.07] p-3.5">
+      <div className="flex items-center justify-between mb-2 min-h-[18px] text-xs">
+        <span className="text-[#94A3B8]">Your Balance Over Time</span>
         {activePoint ? (
-          <span className="font-num text-[11px] text-[#E6EEF9]">
+          <span className="text-white font-semibold tabular-nums">
             {formatShortDate(activePoint.time, interval)} ·{' '}
-            <span className="font-semibold">
-              {formatMoney(activePoint.value, currency)}
-            </span>
+            {formatValueInCurrency(activePoint.value, displayCode, { kind: 'amount' })}
           </span>
         ) : (
-          <span className="text-[10px] font-num text-[#6F86AA]">
-            {curve.length} bars · Hover to inspect
+          <span className="text-[#64748B] tabular-nums">
+            Started with {formatValueInCurrency(initialAmount, displayCode, { kind: 'amount' })}
           </span>
         )}
       </div>
@@ -137,92 +144,66 @@ function EquityCurveChart({
         }}
       >
         <defs>
-          <linearGradient id="equityGrad" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id="equityGradGlass" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={stroke} stopOpacity="0.28" />
-            <stop offset="100%" stopColor={stroke} stopOpacity="0.0" />
+            <stop offset="100%" stopColor={stroke} stopOpacity="0.00" />
           </linearGradient>
         </defs>
 
         <line
-          x1="8"
+          x1="6"
           y1={layout.baselineY}
-          x2={layout.w - 8}
+          x2={layout.w - 6}
           y2={layout.baselineY}
-          stroke="#374151"
-          strokeDasharray="3 3"
+          stroke="rgba(255, 255, 255, 0.16)"
+          strokeDasharray="3 4"
           strokeWidth="1"
         />
 
-        {layout.areaPath && <path d={layout.areaPath} fill="url(#equityGrad)" />}
+        {layout.areaPath && <path d={layout.areaPath} fill="url(#equityGradGlass)" />}
 
         {layout.pts.length > 1 ? (
           <path
             d={layout.linePath}
             fill="none"
             stroke={stroke}
-            strokeWidth="2"
+            strokeWidth="2.2"
             strokeLinejoin="round"
             strokeLinecap="round"
           />
         ) : (
-          <circle cx={layout.pts[0].x} cy={layout.pts[0].y} r="4" fill={stroke} />
+          <circle cx={layout.pts[0].x} cy={layout.pts[0].y} r="3.5" fill={stroke} />
         )}
 
         {layout.peakPt && layout.pts.length > 1 && (
-          <circle
-            cx={layout.peakPt.x}
-            cy={layout.peakPt.y}
-            r="3.2"
-            fill="#10B981"
-            stroke="#0B0E14"
-            strokeWidth="1.5"
-          />
+          <circle cx={layout.peakPt.x} cy={layout.peakPt.y} r="3.5" fill="#34D399" />
         )}
         {layout.worstPt && layout.pts.length > 1 && (
-          <circle
-            cx={layout.worstPt.x}
-            cy={layout.worstPt.y}
-            r="3.2"
-            fill="#F43F5E"
-            stroke="#0B0E14"
-            strokeWidth="1.5"
-          />
+          <circle cx={layout.worstPt.x} cy={layout.worstPt.y} r="3.5" fill="#FB7185" />
         )}
 
         {activePoint && (
           <>
             <line
               x1={activePoint.x}
-              y1="6"
+              y1="4"
               x2={activePoint.x}
-              y2={layout.h - 6}
-              stroke="#6B7280"
-              strokeDasharray="2 2"
+              y2={layout.h - 4}
+              stroke="rgba(56, 189, 248, 0.45)"
+              strokeDasharray="2 3"
               strokeWidth="1"
             />
             <circle
               cx={activePoint.x}
               cy={activePoint.y}
-              r="4"
-              fill="#F3F4F6"
+              r="4.5"
+              fill="#FFFFFF"
               stroke={stroke}
               strokeWidth="2"
             />
           </>
         )}
       </svg>
-
-      <div className="flex items-center justify-between text-[10px] font-num text-[#6B7280] mt-1">
-        <span>Entry: {formatMoney(initialAmount, currency)}</span>
-        <div className="flex items-center gap-3">
-          <span className="inline-flex items-center gap-1">
-            <span className="w-2 h-2 rounded-full bg-[#10B981]" /> Peak
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="w-2 h-2 rounded-full bg-[#F43F5E]" /> Dip
-          </span>
-        </div>
-      </div>
     </div>
   )
 }
@@ -232,16 +213,42 @@ export function WhatIfSimulator({
   interval,
   activeRange,
   currency,
+  asOfDate,
+  isDelayed30d,
   entryCandle,
   amountInput,
   onAmountInputChange,
   showPriceLine,
   onTogglePriceLine,
 }: WhatIfSimulatorProps) {
+  const {
+    formatMoney,
+    getConversionFactor,
+    getEffectiveCurrency,
+    getWhatIfPresets,
+  } = useCurrency()
+
+  const displayCode = getEffectiveCurrency(currency)
+  const displayMeta = getCurrencyMeta(displayCode)
+  const fxFactor = getConversionFactor(currency, displayCode)
+
   const presets = useMemo(
-    () => (currency === '₹' ? [500, 5000, 25000, 100000] : [10, 50, 100, 1000]),
-    [currency],
+    () => getWhatIfPresets(displayCode),
+    [displayCode, getWhatIfPresets],
   )
+
+  const sliderMin = presets[0] ?? 10
+  const sliderMax = (presets[presets.length - 1] ?? 1000) * 2
+  const sliderStep = Math.max(1, Math.round(sliderMin / 2))
+
+  const [lastDisplayCode, setLastDisplayCode] = useState<CurrencyCode>(displayCode)
+  useEffect(() => {
+    if (lastDisplayCode !== displayCode) {
+      setLastDisplayCode(displayCode)
+      const nextDefault = presets[1] ?? presets[0] ?? 50
+      onAmountInputChange(String(nextDefault))
+    }
+  }, [displayCode, lastDisplayCode, presets, onAmountInputChange])
 
   const [result, setResult] = useState<WhatIfResponse | null>(null)
   const [loading, setLoading] = useState(false)
@@ -251,10 +258,12 @@ export function WhatIfSimulator({
 
   useEffect(() => {
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      setError('Enter an amount greater than 0.')
+      setError('Enter an amount greater than 0')
       setResult(null)
       return
     }
+
+    const nativeAmount = fxFactor > 0 ? numericAmount / fxFactor : numericAmount
 
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
@@ -266,7 +275,7 @@ export function WhatIfSimulator({
           interval,
           range: activeRange ?? undefined,
           entryTime: entryCandle.time,
-          amount: numericAmount,
+          amount: nativeAmount,
         },
         controller.signal,
       )
@@ -285,64 +294,66 @@ export function WhatIfSimulator({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [symbol, interval, activeRange, entryCandle.time, numericAmount])
+  }, [symbol, interval, activeRange, entryCandle.time, numericAmount, fxFactor])
 
   const isProfit = (result?.profitLoss ?? 0) >= 0
+  const isDelayed = isIndiaDelayed(symbol, isDelayed30d, result?.assetType)
+  const resolvedAsOfShort = formatLagShortDate(
+    asOfDate ?? (result ? formatUnixToIsoDate(result.currentTime) : null),
+  )
+
+  const convertedCurve = useMemo(() => {
+    if (!result) return []
+    return result.equityCurve.map((pt) => ({
+      time: pt.time,
+      value: pt.value * fxFactor,
+    }))
+  }, [result, fxFactor])
+
+  const formatPresetChip = (preset: number) => {
+    if (preset >= 1_000_000) return `${displayMeta.symbol}${preset / 1_000_000}M`
+    if (preset >= 10_000) return `${displayMeta.symbol}${preset / 1_000}K`
+    return `${displayMeta.symbol}${preset.toLocaleString(displayCode === 'INR' ? 'en-IN' : 'en-US')}`
+  }
+
+  const clampedSliderVal = Number.isFinite(numericAmount)
+    ? Math.min(sliderMax, Math.max(sliderMin, numericAmount))
+    : sliderMin
 
   return (
     <div className="space-y-4">
-      {/* Entry Point Card */}
-      <div className="surface-glow-amber rounded-xl p-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <p className="text-[10px] uppercase tracking-wider text-amber-300 font-semibold">
-              Simulated Entry Candle
-            </p>
-            <p className="font-num text-xs font-semibold text-[#E6EEF9] mt-0.5">
-              {formatCandleTimestamp(entryCandle.time, interval)}
-            </p>
-          </div>
-          <div className="text-right">
-            <p className="text-[10px] uppercase tracking-wider text-[#8DA2C0]">
-              Entry Close
-            </p>
-            <p className="font-num text-xs font-bold text-amber-300 mt-0.5">
-              {formatPrice(entryCandle.close, currency)}
-            </p>
-          </div>
+      {/* Entry Point Card + Chart Line Toggle */}
+      <div className="rounded-[16px] bg-white/[0.03] border border-white/[0.07] px-3.5 py-2.5 flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <span className="text-[11px] text-[#94A3B8] block truncate">
+            If you bought on {formatCandleTimestamp(entryCandle.time, interval)}
+          </span>
+          <span className="text-sm font-semibold text-amber-300 tabular-nums block mt-0.5">
+            at {formatMoney(entryCandle.close, currency)}
+          </span>
         </div>
-        <div className="mt-2 pt-2 border-t border-amber-400/20 flex items-center justify-between gap-2 text-[11px] text-[#8DA2C0]">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <MousePointerClick className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="truncate">Click any candle to move entry</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => onTogglePriceLine(!showPriceLine)}
-            className={`interactive-lift shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-num border ${
-              showPriceLine
-                ? 'bg-amber-500/18 text-amber-200 border-amber-400/40 hover:bg-amber-500/25'
-                : 'surface-inset text-[#8DA2C0] hover:text-[#E6EEF9]'
-            }`}
-          >
-            {showPriceLine ? (
-              <>
-                <X className="w-2.5 h-2.5" />
-                Hide Line
-              </>
-            ) : (
-              'Show Line'
-            )}
-          </button>
-        </div>
+
+        <button
+          type="button"
+          onClick={() => onTogglePriceLine(!showPriceLine)}
+          title={showPriceLine ? 'Hide entry line on chart' : 'Show entry line on chart'}
+          className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 border transition-colors ${
+            showPriceLine
+              ? 'bg-amber-500/15 border-amber-400/35 text-amber-300'
+              : 'bg-white/[0.04] border-white/[0.08] text-[#94A3B8] hover:text-white'
+          }`}
+        >
+          {showPriceLine ? (
+            <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
+          ) : (
+            <EyeOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+          )}
+        </button>
       </div>
 
-      {/* Amount Picker */}
-      <div className="space-y-2">
-        <label className="block text-[10px] uppercase tracking-wider text-[#8DA2C0]">
-          Hypothetical Investment ({currency})
-        </label>
-        <div className="grid grid-cols-4 gap-1.5">
+      {/* Amount Picker: Quick Preset Pills + Interactive Slider + Custom Input */}
+      <div className="space-y-2.5">
+        <div className="glass-inset grid grid-cols-4 gap-1 p-1 rounded-full">
           {presets.map((preset) => {
             const active = numericAmount === preset
             return (
@@ -353,175 +364,145 @@ export function WhatIfSimulator({
                   onAmountInputChange(String(preset))
                   onTogglePriceLine(true)
                 }}
-                className={`interactive-lift py-1.5 rounded-lg font-num text-xs font-semibold ${
+                className={`h-7 rounded-full text-xs tabular-nums transition-all ${
                   active
-                    ? 'surface-pill-active'
-                    : 'surface-inset text-[#8DA2C0] hover:text-[#E6EEF9] hover:border-sky-400/35'
+                    ? 'glass-pill-active'
+                    : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
-                {currency}
-                {preset.toLocaleString(currency === '₹' ? 'en-IN' : 'en-US')}
+                {formatPresetChip(preset)}
               </button>
             )
           })}
         </div>
 
-        <div className="surface-inset flex items-center focus-within:border-sky-400/60 focus-within:ring-1 focus-within:ring-sky-400/25 rounded-xl px-3 h-9 transition-all duration-150">
-          <span className="font-num text-xs text-[#6F86AA] mr-2">{currency}</span>
+        <div className="flex items-center gap-3">
           <input
-            type="number"
-            min="1"
-            step="any"
-            value={amountInput}
+            type="range"
+            min={sliderMin}
+            max={sliderMax}
+            step={sliderStep}
+            value={clampedSliderVal}
             onChange={(e) => {
               onAmountInputChange(e.target.value)
               onTogglePriceLine(true)
             }}
-            aria-label="Custom simulation amount"
-            className="bg-transparent text-xs font-num font-semibold text-[#E6EEF9] focus:outline-none w-full"
+            aria-label="Adjust What-If amount"
+            className="flex-1 accent-emerald-400 cursor-pointer h-1.5 bg-white/10 rounded-full"
           />
+
+          <div className="inline-flex items-center bg-black/35 border border-white/[0.10] focus-within:border-white/[0.25] rounded-full px-3 h-8 w-28 shrink-0">
+            <span className="text-xs text-[#64748B] mr-1">{displayMeta.symbol}</span>
+            <input
+              type="number"
+              min="1"
+              step="any"
+              value={amountInput}
+              onChange={(e) => {
+                onAmountInputChange(e.target.value)
+                onTogglePriceLine(true)
+              }}
+              aria-label="Custom simulation amount"
+              className="bg-transparent text-xs font-semibold text-white tabular-nums focus:outline-none w-full"
+            />
+          </div>
         </div>
       </div>
 
       {error && (
-        <div className="surface-glow-bear rounded-xl p-3 text-xs text-rose-200">
+        <div className="rounded-xl bg-rose-500/10 border border-rose-400/20 px-3 py-2 text-xs text-rose-300">
           {error}
         </div>
       )}
 
-      {/* Simulation Outcome */}
+      {/* Big Expressive Outcome + Smooth Equity Curve + 3 Summary Tiles */}
       {result && !error && (
-        <div className={`space-y-3 transition-opacity ${loading ? 'opacity-65' : 'opacity-100'}`}>
-          <div
-            className={`rounded-xl p-3.5 ${
-              isProfit ? 'surface-glow-bull' : 'surface-glow-bear'
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <p className="text-[10px] uppercase tracking-wider text-[#8DA2C0]">
-                  Simulated Value (Latest Bar)
-                </p>
-                <p className="font-num text-2xl font-bold text-[#F0F6FF] mt-0.5">
-                  {formatMoney(result.currentValue, result.currency)}
-                </p>
-              </div>
-              <div
-                className={`inline-flex items-center gap-0.5 px-2 py-1 rounded-lg font-num text-xs font-bold border ${
+        <div className={`space-y-4 transition-opacity ${loading ? 'opacity-60' : 'opacity-100'}`}>
+          <div className="rounded-[18px] bg-white/[0.03] border border-white/[0.07] p-4">
+            <span className="text-xs text-[#94A3B8] block">
+              {isDelayed ? `By ${resolvedAsOfShort} you'd have` : "Today you'd have"}
+            </span>
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mt-1">
+              <p className="font-display text-3xl font-bold tracking-[-0.03em] text-white tabular-nums">
+                {formatMoney(result.currentValue, result.currency, { kind: 'amount' })}
+              </p>
+              <span
+                className={`inline-flex items-center gap-0.5 px-2.5 py-0.5 rounded-full text-xs font-semibold tabular-nums ${
                   isProfit
-                    ? 'bg-emerald-500/20 text-[#10B981] border-emerald-400/35'
-                    : 'bg-rose-500/20 text-[#F43F5E] border-rose-400/35'
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-rose-500/15 text-rose-300'
                 }`}
               >
                 {isProfit ? (
-                  <ArrowUpRight className="w-3.5 h-3.5" />
+                  <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={2} />
                 ) : (
-                  <ArrowDownRight className="w-3.5 h-3.5" />
+                  <ArrowDownRight className="w-3.5 h-3.5" strokeWidth={2} />
                 )}
-                {formatPct(result.returnPct)}
-              </div>
+                {formatMoney(result.profitLoss, result.currency, {
+                  signed: true,
+                  kind: 'amount',
+                })}{' '}
+                ({formatPct(result.returnPct)})
+              </span>
             </div>
-
-            <div className="mt-3 pt-2.5 border-t border-blue-400/15 grid grid-cols-2 gap-2 text-xs">
-              <div>
-                <span className="text-[10px] text-[#8DA2C0] block">Profit / Loss</span>
-                <span
-                  className={`font-num font-semibold ${
-                    isProfit ? 'text-[#10B981]' : 'text-[#F43F5E]'
-                  }`}
-                >
-                  {formatMoney(result.profitLoss, result.currency, true)}
-                </span>
-              </div>
-              <div className="text-right">
-                <span className="text-[10px] text-[#8DA2C0] block">
-                  {result.assetType === 'CRYPTO' || result.assetType === 'DEX'
-                    ? 'Units Bought'
-                    : 'Shares Bought'}
-                </span>
-                <span className="font-num font-semibold text-[#E6EEF9]">
-                  {formatShares(result.sharesBought)}
-                </span>
-              </div>
-            </div>
+            <p className="text-[11px] text-[#64748B] mt-1.5 tabular-nums">
+              {formatShares(result.sharesBought)}{' '}
+              {getAssetQuantityUnit(symbol, result.assetType, result.sharesBought)}
+            </p>
           </div>
 
           <EquityCurveChart
-            curve={result.equityCurve}
-            initialAmount={result.amount}
-            currency={result.currency}
+            curve={convertedCurve}
+            initialAmount={result.amount * fxFactor}
+            displayCode={displayCode}
             interval={interval}
             peakDate={result.peakDate}
             worstDate={result.worstDate}
           />
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="surface-glow-bull rounded-xl p-3">
-              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-[#10B981] font-semibold">
-                <Trophy className="w-3.5 h-3.5" />
-                Best Exit (Peak)
-              </div>
-              <p className="font-num text-sm font-bold text-[#F0F6FF] mt-1.5">
-                {formatMoney(result.peakValue, result.currency)}
-              </p>
-              <p className="font-num text-[11px] text-[#10B981] font-medium">
-                {formatPct(result.peakReturnPct)}
-              </p>
-              <p className="font-num text-[10px] text-[#8DA2C0] mt-1.5">
-                {formatPrice(result.peakPrice, result.currency)} ·{' '}
-                {formatShortDate(result.peakDate, interval)}
-              </p>
+          {/* 3 Clean Summary Tiles: Now / As-Of Date | Highest Point | Biggest Dip */}
+          <div className="grid grid-cols-3 gap-2 tabular-nums">
+            <div className="rounded-[14px] bg-white/[0.03] border border-white/[0.06] p-3">
+              <span className="text-[11px] text-[#64748B] block">
+                {isDelayed ? resolvedAsOfShort : 'Now'}
+              </span>
+              <span className="text-xs font-semibold text-white block mt-1 truncate">
+                {formatMoney(result.currentValue, result.currency, { kind: 'amount' })}
+              </span>
+              <span
+                className={`text-[11px] font-medium block mt-0.5 ${
+                  isProfit ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {formatPct(result.returnPct, 1)}
+              </span>
             </div>
 
-            <div className="surface-glow-bear rounded-xl p-3">
-              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-[#F43F5E] font-semibold">
-                <ShieldAlert className="w-3.5 h-3.5" />
-                Scariest Dip
-              </div>
-              <p className="font-num text-sm font-bold text-[#F0F6FF] mt-1.5">
-                {formatMoney(result.worstValue, result.currency)}
-              </p>
-              <p className="font-num text-[11px] text-[#F43F5E] font-medium">
-                {formatPct(result.maxDrawdownPct)} drawdown
-              </p>
-              <p className="font-num text-[10px] text-[#8DA2C0] mt-1.5">
-                {formatPrice(result.worstPrice, result.currency)} ·{' '}
-                {formatShortDate(result.worstDate, interval)}
-              </p>
+            <div
+              className="rounded-[14px] bg-white/[0.03] border border-white/[0.06] p-3"
+              title={`Highest price ${formatMoney(result.peakPrice, result.currency)} on ${formatShortDate(result.peakDate, interval)}`}
+            >
+              <span className="text-[11px] text-emerald-300/80 block">Highest</span>
+              <span className="text-xs font-semibold text-white block mt-1 truncate">
+                {formatMoney(result.peakValue, result.currency, { kind: 'amount' })}
+              </span>
+              <span className="text-[11px] font-medium text-emerald-400 block mt-0.5">
+                {formatPct(result.peakReturnPct, 1)}
+              </span>
             </div>
-          </div>
 
-          <div className="surface-inset rounded-xl p-3 text-[11px] text-[#8DA2C0] leading-relaxed">
-            {result.barsHeld === 0 ? (
-              <span>
-                You picked the latest candle — click an earlier dip or breakout bar on the
-                chart to see how a real hold would have played out over time.
+            <div
+              className="rounded-[14px] bg-white/[0.03] border border-white/[0.06] p-3"
+              title={`Lowest dip ${formatMoney(result.worstPrice, result.currency)} on ${formatShortDate(result.worstDate, interval)}`}
+            >
+              <span className="text-[11px] text-rose-300/80 block">Biggest Dip</span>
+              <span className="text-xs font-semibold text-white block mt-1 truncate">
+                {formatMoney(result.worstValue, result.currency, { kind: 'amount' })}
               </span>
-            ) : result.maxDrawdownPct <= -10 ? (
-              <span>
-                <strong className="text-[#E6EEF9]">Discipline check:</strong> Even if this
-                trade ended at{' '}
-                <span className="font-num text-[#E6EEF9]">{formatPct(result.returnPct)}</span>,
-                you would have watched your position drop to{' '}
-                <span className="font-num text-[#F43F5E]">
-                  {formatPct(result.maxDrawdownPct)}
-                </span>{' '}
-                along the way.
+              <span className="text-[11px] font-medium text-rose-400 block mt-0.5">
+                {formatPct(result.maxDrawdownPct, 1)}
               </span>
-            ) : (
-              <span>
-                <strong className="text-[#E6EEF9]">Position summary:</strong> Held across{' '}
-                <span className="font-num text-[#E6EEF9]">{result.barsHeld}</span> bars from{' '}
-                <span className="font-num text-[#E6EEF9]">
-                  {formatPrice(result.entryPrice, result.currency)}
-                </span>{' '}
-                to{' '}
-                <span className="font-num text-[#E6EEF9]">
-                  {formatPrice(result.currentPrice, result.currency)}
-                </span>
-                .
-              </span>
-            )}
+            </div>
           </div>
         </div>
       )}

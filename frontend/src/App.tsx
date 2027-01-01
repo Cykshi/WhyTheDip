@@ -1,53 +1,92 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Activity,
   AlertCircle,
   Calculator,
+  CandlestickChart,
   Clock,
   EyeOff,
+  GitCompareArrows,
   Info,
-  Microscope,
+  Loader2,
+  PlayCircle,
   RefreshCw,
+  Ruler,
   Search,
+  Sparkles,
+  Star,
+  TrendingUp,
   Wallet,
+  Zap,
 } from 'lucide-react'
 import {
+  API_BASE,
   fetchBenchmark,
   fetchCandles,
   fetchDossier,
-  formatMoney,
-  formatPrice,
+  fetchHomeFeed,
+  fetchQuotes,
+  isNetworkApiError,
   pingHealth,
 } from './api/client'
+import { normalizeCurrencyCode, useCurrency } from './context/CurrencyContext'
+import { useBinanceLiveStream } from './hooks/useBinanceLiveStream'
 import { BarReplayControls, type ReplaySpeed } from './components/BarReplayControls'
 import { CandleChart } from './components/CandleChart'
 import { CandleXRay } from './components/CandleXRay'
 import { CompanyDossier } from './components/CompanyDossier'
 import { Footer } from './components/Footer'
+import { HomeScreen } from './components/HomeScreen'
+import { LearnersGuide } from './components/LearnersGuide'
 import { PracticeWallet } from './components/PracticeWallet'
+import { ProfileModal } from './components/ProfileModal'
+import { StatusBanner } from './components/StatusBanner'
+import { useToast } from './components/Toast'
 import { TopHeader } from './components/TopHeader'
 import { WhatIfSimulator } from './components/WhatIfSimulator'
 import {
+  canonicalHighlightSymbol,
+  getHighlights,
+  isHighlighted,
+  toggleHighlight,
+} from './storage/highlights'
+import {
   closeVirtualPosition,
   createInitialWallet,
+  evaluatePosition,
+  formatIsoDateShort,
+  getPositionMode,
   loadPracticeWallet,
   logCompletedReplayTrade,
   openVirtualPosition,
   savePracticeWallet,
 } from './storage/practiceWallet'
+import {
+  formatShortDate as formatLagShortDate,
+  formatUnixToIsoDate,
+  INDIA_LAG_TOOLTIP,
+  isIndiaDelayed,
+} from './utils/dateLabels'
 import type {
+  AssetType,
   BenchmarkResponse,
   CandleData,
   CandlesResponse,
   ChartMode,
   ChartPriceLineOverlay,
   DossierResponse,
+  HighlightItem,
+  HomeFeedResponse,
   InspectorTab,
   IntervalKey,
+  MarketCardItem,
+  PracticePosition,
   PracticeWalletState,
   RangeKey,
   ReasonTag,
   ReplayClosedResult,
   ReplayOpenPosition,
+  ViewMode,
 } from './types'
 
 function pickDefaultCandle(candles: CandleData[]): CandleData | null {
@@ -64,9 +103,114 @@ const SPEED_MS: Record<ReplaySpeed, number> = {
   4: 200,
 }
 
+const TIMEFRAMES: { key: IntervalKey; label: string }[] = [
+  { key: '1m', label: '1m' },
+  { key: '5m', label: '5m' },
+  { key: '15m', label: '15m' },
+  { key: '30m', label: '30m' },
+  { key: '1h', label: '1h' },
+  { key: '4h', label: '4h' },
+  { key: '1d', label: '1D' },
+  { key: '1w', label: '1W' },
+]
+
+const LINE_RANGES: RangeKey[] = ['1H', '4H', '1D', '1W', '1M', '1Y', 'ALL']
+
+const AVATAR_GRADIENTS = [
+  'from-sky-500/30 to-indigo-500/20 text-sky-200 border-sky-400/25',
+  'from-emerald-500/30 to-teal-500/20 text-emerald-200 border-emerald-400/25',
+  'from-rose-500/30 to-orange-500/20 text-rose-200 border-rose-400/25',
+  'from-violet-500/30 to-fuchsia-500/20 text-violet-200 border-violet-400/25',
+  'from-amber-500/30 to-orange-500/20 text-amber-200 border-amber-400/25',
+  'from-cyan-500/30 to-blue-500/20 text-cyan-200 border-cyan-400/25',
+]
+
+function avatarTone(sym: string): string {
+  let hash = 0
+  for (let i = 0; i < sym.length; i++) {
+    hash = (hash * 31 + sym.charCodeAt(i)) | 0
+  }
+  return AVATAR_GRADIENTS[Math.abs(hash) % AVATAR_GRADIENTS.length]
+}
+
+function monogramText(displaySymbol: string): string {
+  const clean = displaySymbol
+    .replace(/\.NS$|\.BO$/i, '')
+    .replace(/\/USDT$|-USD$|USDT$/i, '')
+    .replace(/[^A-Za-z0-9]/g, '')
+  return (clean.slice(0, 2) || 'WD').toUpperCase()
+}
+
+function categoryBadge(assetType: AssetType | string, isLagged?: boolean) {
+  if (assetType === 'IN' || isLagged) {
+    return {
+      label: 'India · 30d lag',
+      tone: 'bg-amber-500/12 text-amber-300 border-amber-400/25 cursor-help',
+      title: INDIA_LAG_TOOLTIP,
+    }
+  }
+  if (assetType === 'CRYPTO') {
+    return {
+      label: 'Crypto · 24/7',
+      tone: 'bg-sky-500/12 text-sky-300 border-sky-400/25',
+      title: 'Live 24/7 cryptocurrency market data',
+    }
+  }
+  if (assetType === 'DEX') {
+    return {
+      label: 'Trending On-Chain',
+      tone: 'bg-violet-500/12 text-violet-300 border-violet-400/25',
+      title: 'On-chain decentralized exchange pool',
+    }
+  }
+  return {
+    label: 'US Stock',
+    tone: 'bg-white/[0.06] text-[#CBD5E1] border-white/[0.10]',
+    title: 'US equity market data',
+  }
+}
+
+function readInitialRoute(): { viewMode: ViewMode; symbol: string } {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('view') === 'learn') {
+      return { viewMode: 'learn', symbol: 'NVDA' }
+    }
+    const raw = params.get('symbol')?.trim()
+    if (raw) {
+      const norm = raw.toUpperCase().startsWith('DEX:') ? raw : raw.toUpperCase()
+      return { viewMode: 'terminal', symbol: norm }
+    }
+  } catch {
+    // ignore URL parse error
+  }
+  return { viewMode: 'home', symbol: 'NVDA' }
+}
+
+function deriveFallbackLabel(sym: string): string {
+  if (sym.toUpperCase().startsWith('DEX:')) {
+    const parts = sym.split(':')
+    const net = (parts[1] || 'DEX').toUpperCase()
+    const addr = parts[2] || ''
+    const shortAddr = addr.length > 10 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr
+    return `DEX Pool (${shortAddr}) • ${net}`
+  }
+  return sym
+}
+
 export default function App() {
-  const [symbol, setSymbol] = useState<string>('NVDA')
-  const [symbolLabel, setSymbolLabel] = useState<string>('NVDA')
+  const {
+    formatMoney: formatDisplayMoney,
+    getEffectiveCurrency,
+    isConverted,
+  } = useCurrency()
+  const { showToast } = useToast()
+  const initialRoute = useMemo(() => readInitialRoute(), [])
+  const [viewMode, setViewMode] = useState<ViewMode>(initialRoute.viewMode)
+  const [symbol, setSymbol] = useState<string>(initialRoute.symbol)
+  const [symbolLabel, setSymbolLabel] = useState<string>(() =>
+    deriveFallbackLabel(initialRoute.symbol),
+  )
   const [chartMode, setChartMode] = useState<ChartMode>('candles')
   const [interval, setInterval] = useState<IntervalKey>('1d')
   const [selectedRange, setSelectedRange] = useState<RangeKey>('1D')
@@ -74,31 +218,44 @@ export default function App() {
   const [selectedCandle, setSelectedCandle] = useState<CandleData | null>(null)
   const [activeTab, setActiveTab] = useState<InspectorTab>('xray')
   const [showAnomalies, setShowAnomalies] = useState<boolean>(true)
-  const [loading, setLoading] = useState<boolean>(true)
+  const [loading, setLoading] = useState<boolean>(false)
   const [error, setError] = useState<string | null>(null)
   const [refreshNonce, setRefreshNonce] = useState<number>(0)
   const [focusSearchNonce, setFocusSearchNonce] = useState<number>(0)
   const [candlesSettledSymbol, setCandlesSettledSymbol] = useState<string | null>(null)
   const [backendReady, setBackendReady] = useState<boolean>(false)
+  const [serverOffline, setServerOffline] = useState<boolean>(false)
+  const [retryingServer, setRetryingServer] = useState<boolean>(false)
   const [isWakingBackend, setIsWakingBackend] = useState<boolean>(false)
   const [wakeError, setWakeError] = useState<string | null>(null)
   const [wakeNonce, setWakeNonce] = useState<number>(0)
+  const [pendingReplayLaunch, setPendingReplayLaunch] = useState<boolean>(false)
+
+  // Home Market Hub & Favorites state
+  const [homeFeed, setHomeFeed] = useState<HomeFeedResponse | null>(null)
+  const [homeLoading, setHomeLoading] = useState<boolean>(true)
+  const [homeError, setHomeError] = useState<string | null>(null)
+  const [homeRefreshNonce, setHomeRefreshNonce] = useState<number>(0)
+  const [highlights, setHighlights] = useState<HighlightItem[]>(() => getHighlights())
+  const [customQuotes, setCustomQuotes] = useState<Record<string, MarketCardItem>>({})
 
   // What-If shared state
   const [whatIfAmountInput, setWhatIfAmountInput] = useState<string>('100')
   const [showWhatIfLine, setShowWhatIfLine] = useState<boolean>(true)
 
-  // Milestone 2 Dossier state
+  // Company Dossier state
   const [dossier, setDossier] = useState<DossierResponse | null>(null)
   const [dossierLoading, setDossierLoading] = useState<boolean>(true)
   const [dossierError, setDossierError] = useState<string | null>(null)
 
-  // Milestone 3: Benchmark Comparison Overlay state
+  // Benchmark Comparison Overlay, Dip Ruler & 20-Bar Trend Line state
   const [showBenchmark, setShowBenchmark] = useState<boolean>(false)
   const [benchmark, setBenchmark] = useState<BenchmarkResponse | null>(null)
   const [benchmarkLoading, setBenchmarkLoading] = useState<boolean>(false)
+  const [isMeasureActive, setIsMeasureActive] = useState<boolean>(false)
+  const [showTrendLine, setShowTrendLine] = useState<boolean>(false)
 
-  // Milestone 3: Blind Bar Replay state
+  // Practice Replay state
   const [isReplayOpen, setIsReplayOpen] = useState<boolean>(false)
   const [replayIndex, setReplayIndex] = useState<number | null>(null)
   const [isPickingReplayCutoff, setIsPickingReplayCutoff] = useState<boolean>(false)
@@ -107,10 +264,36 @@ export default function App() {
   const [replayOpenPos, setReplayOpenPos] = useState<ReplayOpenPosition | null>(null)
   const [replayClosedResult, setReplayClosedResult] = useState<ReplayClosedResult | null>(null)
 
-  // Milestone 3: Persistent Local Practice Wallet & Habit Journal
+  // Persistent Local Play Money Wallet & Habit Journal
   const [wallet, setWallet] = useState<PracticeWalletState>(() => loadPracticeWallet())
 
+  // Live hydration when a signed-in profile loads Favorites & Play Money Wallet
+  useEffect(() => {
+    const onProfileHydrated = () => {
+      setHighlights(getHighlights())
+      setWallet(loadPracticeWallet())
+    }
+    window.addEventListener('whythedip:profile-hydrated', onProfileHydrated)
+    return () => window.removeEventListener('whythedip:profile-hydrated', onProfileHydrated)
+  }, [])
+
   const prevSymbolRef = useRef<string>(symbol)
+
+  useEffect(() => {
+    if (viewMode === 'learn') {
+      document.title = 'Learn · WhyTheDip'
+    } else if (viewMode === 'terminal') {
+      const tag = series?.displaySymbol || symbolLabel || symbol
+      if (series) {
+        const px = formatDisplayMoney(series.latestPrice, series.currency)
+        document.title = `${tag} ${px} · WhyTheDip`
+      } else {
+        document.title = `${tag} · WhyTheDip`
+      }
+    } else {
+      document.title = 'WhyTheDip — Markets & Learning Lab'
+    }
+  }, [viewMode, series, symbolLabel, symbol, formatDisplayMoney])
 
   const exitReplay = useCallback(() => {
     setIsReplayOpen(false)
@@ -121,11 +304,35 @@ export default function App() {
     setReplayClosedResult(null)
   }, [])
 
+  const navigateHome = useCallback(
+    (pushHistory = true) => {
+      exitReplay()
+      setViewMode('home')
+      if (pushHistory && window.location.search) {
+        window.history.pushState({ viewMode: 'home' }, '', '/')
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    },
+    [exitReplay],
+  )
+
   const handleSelectSymbol = useCallback(
-    (nextSymbol: string, readableLabel?: string) => {
+    (nextSymbol: string, readableLabel?: string, pushHistory = true) => {
       exitReplay()
       setSymbol(nextSymbol)
-      // Default .NS/.BO tickers to 1M in Line Mode if currently on a short intraday range
+      setViewMode('terminal')
+      if (pushHistory) {
+        const nextUrl = `/?symbol=${encodeURIComponent(nextSymbol)}`
+        const currentUrl = `${window.location.pathname}${window.location.search}`
+        if (currentUrl !== nextUrl) {
+          window.history.pushState(
+            { viewMode: 'terminal', symbol: nextSymbol },
+            '',
+            nextUrl,
+          )
+        }
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' })
       const isNextIndian =
         nextSymbol.toUpperCase().endsWith('.NS') ||
         nextSymbol.toUpperCase().endsWith('.BO')
@@ -134,20 +341,45 @@ export default function App() {
           prev === '1H' || prev === '4H' || prev === '1D' ? '1M' : prev,
         )
       }
-      if (readableLabel) {
-        setSymbolLabel(readableLabel)
-      } else if (nextSymbol.toUpperCase().startsWith('DEX:')) {
-        const parts = nextSymbol.split(':')
-        const net = (parts[1] || 'DEX').toUpperCase()
-        const addr = parts[2] || ''
-        const shortAddr = addr.length > 10 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr
-        setSymbolLabel(`DEX Pool (${shortAddr}) • ${net}`)
-      } else {
-        setSymbolLabel(nextSymbol)
-      }
+      setSymbolLabel(readableLabel || deriveFallbackLabel(nextSymbol))
     },
     [exitReplay],
   )
+
+  const navigateLearn = useCallback(
+    (pushHistory = true) => {
+      exitReplay()
+      setViewMode('learn')
+      if (pushHistory) {
+        const nextUrl = '/?view=learn'
+        const currentUrl = `${window.location.pathname}${window.location.search}`
+        if (currentUrl !== nextUrl) {
+          window.history.pushState({ viewMode: 'learn' }, '', nextUrl)
+        }
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    },
+    [exitReplay],
+  )
+
+  // Browser Back / Forward support
+  useEffect(() => {
+    const handlePopState = () => {
+      const route = readInitialRoute()
+      exitReplay()
+      if (route.viewMode === 'terminal') {
+        setSymbol(route.symbol)
+        setSymbolLabel(deriveFallbackLabel(route.symbol))
+        setViewMode('terminal')
+      } else if (route.viewMode === 'learn') {
+        setViewMode('learn')
+      } else {
+        setViewMode('home')
+      }
+    }
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [exitReplay])
 
   const handleSelectInterval = useCallback(
     (nextInterval: IntervalKey) => {
@@ -181,30 +413,36 @@ export default function App() {
     [chartMode, exitReplay, symbol, selectedRange],
   )
 
-  // Initial cold-start health ping (65s timeout; shows friendly wake-up banner after 4s)
+  // Initial health ping (65s for remote cold starts, 12s for local dev server)
   useEffect(() => {
     const controller = new AbortController()
     setWakeError(null)
     setIsWakingBackend(false)
 
+    const isRemote = Boolean(API_BASE)
     const wakeTimer = window.setTimeout(() => {
-      setIsWakingBackend(true)
+      if (isRemote) setIsWakingBackend(true)
     }, 4000)
 
-    pingHealth(controller.signal, 65_000)
+    pingHealth(controller.signal, isRemote ? 65_000 : 12_000)
       .then(() => {
         window.clearTimeout(wakeTimer)
         setIsWakingBackend(false)
+        setServerOffline(false)
         setBackendReady(true)
       })
       .catch((err: unknown) => {
         window.clearTimeout(wakeTimer)
         if (err instanceof DOMException && err.name === 'AbortError') return
         setIsWakingBackend(false)
+        setHomeLoading(false)
+        if (isNetworkApiError(err)) {
+          setServerOffline(true)
+        }
         setWakeError(
           err instanceof Error
             ? err.message
-            : 'Backend server did not respond in time.',
+            : "Can't reach the local data server right now.",
         )
       })
 
@@ -214,11 +452,125 @@ export default function App() {
     }
   }, [wakeNonce])
 
+  const handleRetryServer = useCallback(async () => {
+    setRetryingServer(true)
+    try {
+      await pingHealth(undefined, 12_000)
+      setServerOffline(false)
+      setWakeError(null)
+      setBackendReady(true)
+      setHomeRefreshNonce((n) => n + 1)
+      setRefreshNonce((n) => n + 1)
+    } catch {
+      setServerOffline(true)
+    } finally {
+      setRetryingServer(false)
+    }
+  }, [])
+
   const activeRange: RangeKey | null = chartMode === 'line' ? selectedRange : null
 
-  // Fetch candles — CRITICAL: immediately clear all stale ticker state when switching symbols
+  // Fetch Home Market Hub once backend is ready
   useEffect(() => {
     if (!backendReady) return
+    const controller = new AbortController()
+    setHomeLoading(true)
+    setHomeError(null)
+
+    fetchHomeFeed(controller.signal, API_BASE ? 65_000 : 18_000)
+      .then((data) => {
+        setHomeFeed(data)
+        setServerOffline(false)
+        setHomeLoading(false)
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return
+        if (isNetworkApiError(err)) {
+          setServerOffline(true)
+        }
+        setHomeError(err instanceof Error ? err.message : 'Failed to load Market Hub.')
+        setHomeLoading(false)
+      })
+
+    return () => controller.abort()
+  }, [backendReady, homeRefreshNonce])
+
+  const jumpToBoughtShares = useCallback(() => {
+    const scrollToSection = () => {
+      const el = document.getElementById('bought-shares-section')
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+    }
+    if (viewMode === 'home') {
+      scrollToSection()
+      return
+    }
+    exitReplay()
+    setViewMode('home')
+    if (window.location.search) {
+      window.history.pushState({ viewMode: 'home' }, '', '/')
+    }
+    window.setTimeout(scrollToSection, 90)
+  }, [viewMode, exitReplay])
+
+  // Hydrate custom starred symbols & open Play Money holdings via POST /api/quotes
+  useEffect(() => {
+    if (!backendReady || viewMode !== 'home') return
+    if (highlights.length === 0 && wallet.openPositions.length === 0) return
+
+    const homeKeys = new Set<string>()
+    if (homeFeed) {
+      for (const group of [
+        homeFeed.usStocks,
+        homeFeed.indiaStocks,
+        homeFeed.crypto,
+        homeFeed.trendingDex,
+      ]) {
+        for (const item of group) {
+          homeKeys.add(canonicalHighlightSymbol(item.symbol))
+        }
+      }
+    }
+
+    const neededByKey = new Map<string, string>()
+    for (const h of highlights) {
+      const key = canonicalHighlightSymbol(h.symbol)
+      if (!homeKeys.has(key) && !neededByKey.has(key)) {
+        neededByKey.set(key, h.symbol)
+      }
+    }
+    for (const pos of wallet.openPositions) {
+      const key = canonicalHighlightSymbol(pos.symbol)
+      if (!homeKeys.has(key) && !neededByKey.has(key)) {
+        neededByKey.set(key, pos.symbol)
+      }
+    }
+
+    const missingSymbols = Array.from(neededByKey.values())
+    if (missingSymbols.length === 0) return
+
+    const controller = new AbortController()
+    fetchQuotes(missingSymbols, controller.signal)
+      .then((quotes) => {
+        setCustomQuotes((prev) => {
+          const next = { ...prev }
+          for (const q of quotes) {
+            next[canonicalHighlightSymbol(q.symbol)] = q
+          }
+          return next
+        })
+      })
+      .catch(() => {
+        // ignore aborted or transient quote errors
+      })
+
+    return () => controller.abort()
+  }, [backendReady, viewMode, highlights, wallet.openPositions, homeFeed])
+
+  // Fetch candles (Terminal mode only)
+  useEffect(() => {
+    if (!backendReady || viewMode !== 'terminal') return
     const controller = new AbortController()
     const isSymbolChange = prevSymbolRef.current !== symbol
     prevSymbolRef.current = symbol
@@ -229,13 +581,15 @@ export default function App() {
       setBenchmark(null)
       setShowWhatIfLine(true)
       setCandlesSettledSymbol(null)
+      setIsMeasureActive(false)
     }
     setLoading(true)
     setError(null)
 
-    fetchCandles(symbol, interval, controller.signal, 65_000, activeRange)
+    fetchCandles(symbol, interval, controller.signal, API_BASE ? 65_000 : 18_000, activeRange)
       .then((data) => {
         setSeries(data)
+        setServerOffline(false)
         setSelectedCandle(pickDefaultCandle(data.candles))
         if (data.displaySymbol) {
           setSymbolLabel(
@@ -252,6 +606,9 @@ export default function App() {
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === 'AbortError') return
+        if (isNetworkApiError(err)) {
+          setServerOffline(true)
+        }
         setSeries(null)
         setSelectedCandle(null)
         setError(err instanceof Error ? err.message : 'Failed to load market data.')
@@ -260,11 +617,11 @@ export default function App() {
       })
 
     return () => controller.abort()
-  }, [backendReady, symbol, interval, activeRange, refreshNonce])
+  }, [backendReady, viewMode, symbol, interval, activeRange, refreshNonce])
 
-  // Fetch Company / Asset Dossier — wait for backendReady (and for DEX: pools, wait until /api/candles finishes)
+  // Fetch Company / Asset Dossier (DEX waits for /api/candles first)
   useEffect(() => {
-    if (!backendReady) return
+    if (!backendReady || viewMode !== 'terminal') return
     const isDex = symbol.toUpperCase().startsWith('DEX:')
     if (isDex && candlesSettledSymbol !== symbol) {
       setDossier(null)
@@ -289,14 +646,14 @@ export default function App() {
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === 'AbortError') return
         setDossier(null)
-        setDossierError(err instanceof Error ? err.message : 'Failed to load dossier.')
+        setDossierError(err instanceof Error ? err.message : 'Failed to load company info.')
         setDossierLoading(false)
       })
 
     return () => controller.abort()
-  }, [backendReady, symbol, refreshNonce, candlesSettledSymbol])
+  }, [backendReady, viewMode, symbol, refreshNonce, candlesSettledSymbol])
 
-  // Milestone 3: Fetch Benchmark Overlay when toggled ON
+  // Fetch Benchmark Overlay when toggled ON
   useEffect(() => {
     if (!backendReady || !showBenchmark || !series) {
       setBenchmarkLoading(false)
@@ -320,7 +677,7 @@ export default function App() {
     return () => controller.abort()
   }, [backendReady, showBenchmark, series?.symbol, series?.interval])
 
-  // Compute displayed candles (hides all future candles when Blind Bar Replay cutoff is active!)
+  // Displayed candles (hides future bars during Practice Replay)
   const isBlindReplayActive = isReplayOpen && replayIndex !== null && series !== null
   const displayedCandles = useMemo(() => {
     if (!series) return []
@@ -335,13 +692,53 @@ export default function App() {
     return displayedCandles[displayedCandles.length - 1]
   }, [isBlindReplayActive, displayedCandles])
 
+  // Live 1-Second Binance WebSocket Stream (standard Crypto pairs only, paused in Replay)
+  const {
+    isLive: isBinanceLive,
+    latestTick: binanceLiveTick,
+    tickFlash: liveTickFlash,
+  } = useBinanceLiveStream({
+    symbol: series?.symbol ?? symbol,
+    assetType: series?.assetType,
+    interval: series?.interval ?? interval,
+    enabled:
+      viewMode === 'terminal' &&
+      Boolean(series) &&
+      !isBlindReplayActive &&
+      !loading,
+  })
+
+  const activeLiveTick = useMemo(() => {
+    if (!binanceLiveTick || !series || isBlindReplayActive) return null
+    if (
+      binanceLiveTick.symbol.toUpperCase() !== series.symbol.toUpperCase() ||
+      binanceLiveTick.interval !== series.interval
+    ) {
+      return null
+    }
+    return binanceLiveTick
+  }, [binanceLiveTick, series, isBlindReplayActive])
+
   const executionBar = useMemo(() => {
     if (replayEdgeBar) return replayEdgeBar
-    if (displayedCandles.length > 0) return displayedCandles[displayedCandles.length - 1]
+    if (displayedCandles.length > 0) {
+      const last = displayedCandles[displayedCandles.length - 1]
+      if (activeLiveTick && activeLiveTick.time >= last.time) {
+        return {
+          ...last,
+          time: activeLiveTick.time,
+          open: activeLiveTick.open,
+          high: activeLiveTick.high,
+          low: activeLiveTick.low,
+          close: activeLiveTick.close,
+          volume: activeLiveTick.volume,
+        }
+      }
+      return last
+    }
     return null
-  }, [replayEdgeBar, displayedCandles])
+  }, [replayEdgeBar, displayedCandles, activeLiveTick])
 
-  // Step forward helper (updates Replay open position drawdown & auto-selects newly printed anomaly bars!)
   const stepReplayForward = useCallback(() => {
     if (!series || replayIndex === null) return
     const nextIdx = replayIndex + 1
@@ -380,11 +777,9 @@ export default function App() {
     if (selectedCandle && selectedCandle.time > prevBar.time) {
       setSelectedCandle(prevBar)
     }
-    // Clear replay open pos if user rewound before entry
     setReplayOpenPos((prev) => (prev && prevIdx < prev.entryIndex ? null : prev))
   }, [series, replayIndex, selectedCandle])
 
-  // Play / Pause timer for Bar Replay
   useEffect(() => {
     if (!replayPlaying || !isBlindReplayActive) return
     const id = window.setInterval(() => {
@@ -407,6 +802,95 @@ export default function App() {
     setReplayIndex(randomIdx)
     setSelectedCandle(series.candles[randomIdx])
   }, [series])
+
+  useEffect(() => {
+    if (
+      pendingReplayLaunch &&
+      viewMode === 'terminal' &&
+      series &&
+      series.candles.length >= 40 &&
+      !loading
+    ) {
+      setPendingReplayLaunch(false)
+      startRandomBlindDate()
+    }
+  }, [pendingReplayLaunch, viewMode, series, loading, startRandomBlindDate])
+
+  const showActionToast = useCallback(
+    (
+      text: string,
+      tone: 'amber' | 'emerald' | 'violet' | 'slate',
+      icon: 'star' | 'wallet',
+    ) => {
+      showToast(text, { tone, icon })
+    },
+    [showToast],
+  )
+
+  const showPinFeedback = useCallback(
+    (text: string, pinned: boolean) => {
+      showToast(text, { tone: pinned ? 'amber' : 'slate', icon: 'star' })
+    },
+    [showToast],
+  )
+
+  const handleToggleHighlightItem = useCallback(
+    (item: HighlightItem) => {
+      const wasPinned = isHighlighted(item.symbol, highlights)
+      setHighlights((prev) => toggleHighlight(item, prev))
+      showPinFeedback(
+        wasPinned
+          ? `Removed ${item.displaySymbol} from Favorites`
+          : `Pinned ${item.displaySymbol} to Favorites`,
+        !wasPinned,
+      )
+    },
+    [highlights, showPinFeedback],
+  )
+
+  const canonicalActiveSymbol = useMemo(
+    () => canonicalHighlightSymbol(symbol || series?.symbol || ''),
+    [symbol, series?.symbol],
+  )
+
+  const isCurrentHighlighted = useMemo(
+    () => (canonicalActiveSymbol ? isHighlighted(canonicalActiveSymbol, highlights) : false),
+    [canonicalActiveSymbol, highlights],
+  )
+
+  const handleToggleHighlightCurrent = useCallback(() => {
+    if (!canonicalActiveSymbol) return
+    const wasPinned = isHighlighted(canonicalActiveSymbol, highlights)
+    const upper = canonicalActiveSymbol.toUpperCase()
+    const inferredType: AssetType = upper.startsWith('DEX:')
+      ? 'DEX'
+      : upper.endsWith('.NS') || upper.endsWith('.BO')
+        ? 'IN'
+        : upper.endsWith('USDT') || upper.endsWith('-USD')
+          ? 'CRYPTO'
+          : 'US'
+    const inferredCurrency = inferredType === 'IN' ? '₹' : '$'
+
+    handleToggleHighlightItem({
+      symbol: canonicalActiveSymbol,
+      displaySymbol: series?.displaySymbol || symbolLabel || canonicalActiveSymbol,
+      name: series?.displayName || symbolLabel || canonicalActiveSymbol,
+      assetType: series?.assetType || inferredType,
+      currency: series?.currency || inferredCurrency,
+    })
+
+    showPinFeedback(
+      wasPinned ? 'Removed from Favorites' : 'Added to Your Favorites on Home',
+      !wasPinned,
+    )
+  }, [
+    canonicalActiveSymbol,
+    highlights,
+    series,
+    symbolLabel,
+    handleToggleHighlightItem,
+    showPinFeedback,
+  ])
 
   const handleToggleReplay = useCallback(() => {
     if (isReplayOpen) {
@@ -513,42 +997,95 @@ export default function App() {
     [replayClosedResult, series],
   )
 
-  // Practice Wallet handlers
+  // Play Money Wallet handlers
   const handleWalletOpenPosition = useCallback(
-    (params: { amount: number; reasonTag: ReasonTag; note: string }): string | null => {
-      if (!series || !executionBar) return 'No active bar available.'
+    (params: {
+      amount: number
+      entryPrice: number
+      entryTime: number
+      entryDate: string
+      boughtFromPastDate: boolean
+      reasonTag: ReasonTag
+      note: string
+    }): string | null => {
+      if (!series) return 'No active chart loaded.'
       const cur: '$' | '₹' = series.currency === '₹' ? '₹' : '$'
+      const label = series.displaySymbol || series.symbol
       const res = openVirtualPosition(wallet, {
         symbol: series.symbol,
-        displaySymbol: series.displaySymbol || series.symbol,
+        displaySymbol: label,
+        name: series.displayName || label,
         currency: cur,
         assetType: series.assetType,
         amount: params.amount,
-        entryPrice: executionBar.close,
-        entryTime: executionBar.time,
+        entryPrice: params.entryPrice,
+        entryTime: params.entryTime,
+        entryDate: params.entryDate,
+        boughtFromPastDate: params.boughtFromPastDate,
+        mode: params.boughtFromPastDate ? 'time-machine' : 'live',
         reasonTag: params.reasonTag,
         note: params.note,
         source: isBlindReplayActive ? 'replay' : 'live',
       })
       if (res.error) return res.error
       setWallet(res.wallet)
+      const amtText = formatDisplayMoney(params.amount, cur, { kind: 'amount' })
+      showActionToast(
+        params.boughtFromPastDate
+          ? `Tracked ${amtText} Time-Machine pick on ${label} (${formatIsoDateShort(params.entryDate, false)})`
+          : `Bought ${amtText} of ${label}`,
+        params.boughtFromPastDate ? 'violet' : 'emerald',
+        'wallet',
+      )
       return null
     },
-    [series, executionBar, wallet, isBlindReplayActive],
+    [series, wallet, isBlindReplayActive, formatDisplayMoney, showActionToast],
   )
 
   const handleWalletClosePosition = useCallback(
     (positionId: string, exitPrice: number, exitTime: number) => {
+      const target = wallet.openPositions.find((p) => p.id === positionId)
       setWallet((prev) => closeVirtualPosition(prev, positionId, exitPrice, exitTime))
+      if (target) {
+        const val = evaluatePosition(target, exitPrice)
+        const isTM = getPositionMode(target) === 'time-machine'
+        showActionToast(
+          isTM
+            ? `Closed Time-Machine pick ${target.displaySymbol} (${formatDisplayMoney(val.pnlAmount, target.currency, { signed: true, kind: 'amount' })} · Live cash unchanged)`
+            : `Sold ${target.displaySymbol} for ${formatDisplayMoney(val.currentValue, target.currency, { kind: 'amount' })} (${formatDisplayMoney(val.pnlAmount, target.currency, { signed: true, kind: 'amount' })})`,
+          isTM ? 'violet' : val.pnlAmount >= 0 ? 'emerald' : 'slate',
+          'wallet',
+        )
+      }
     },
-    [],
+    [wallet.openPositions, formatDisplayMoney, showActionToast],
+  )
+
+  const handleSellFromHome = useCallback(
+    (pos: PracticePosition, currentPrice: number, exitTime: number) => {
+      setWallet((prev) => closeVirtualPosition(prev, pos.id, currentPrice, exitTime))
+      const val = evaluatePosition(pos, currentPrice)
+      const isTM = getPositionMode(pos) === 'time-machine'
+      showActionToast(
+        isTM
+          ? `Closed Time-Machine pick ${pos.displaySymbol} (${formatDisplayMoney(val.pnlAmount, pos.currency, { signed: true, kind: 'amount' })} · Live cash unchanged)`
+          : `Sold ${pos.displaySymbol} for ${formatDisplayMoney(val.currentValue, pos.currency, { kind: 'amount' })} (${formatDisplayMoney(val.pnlAmount, pos.currency, { signed: true, kind: 'amount' })})`,
+        isTM ? 'violet' : val.pnlAmount >= 0 ? 'emerald' : 'slate',
+        'wallet',
+      )
+    },
+    [formatDisplayMoney, showActionToast],
   )
 
   const handleWalletReset = useCallback(() => {
     const fresh = createInitialWallet()
     savePracticeWallet(fresh)
     setWallet(fresh)
-  }, [])
+    showToast('Play Money wallet reset to starting cash', {
+      tone: 'sky',
+      icon: 'wallet',
+    })
+  }, [showToast])
 
   const anomalies = useMemo(
     () => displayedCandles.filter((c) => c.isAnomaly),
@@ -560,18 +1097,18 @@ export default function App() {
     return displayedCandles[displayedCandles.length - 1].time
   }, [displayedCandles])
 
-  // Priority horizontal entry line on chart: Replay Position > What-If Entry > Open Practice Position
   const numericWhatIfAmount = Number(whatIfAmountInput)
-  const activePriceLine = useMemo<ChartPriceLineOverlay | null>(() => {
-    if (!series) return null
+  const activePriceLines = useMemo<ChartPriceLineOverlay[]>(() => {
+    if (!series) return []
+    const lines: ChartPriceLineOverlay[] = []
 
     if (replayOpenPos) {
-      return {
+      lines.push({
         price: replayOpenPos.entryPrice,
         color: '#F59E0B',
-        title: `Replay Entry: ${formatPrice(replayOpenPos.entryPrice, series.currency)} (${formatMoney(replayOpenPos.amount, series.currency)})`,
+        title: `Replay Entry: ${formatDisplayMoney(replayOpenPos.entryPrice, series.currency)} (${formatDisplayMoney(replayOpenPos.amount, series.currency, { kind: 'amount' })})`,
         dashed: true,
-      }
+      })
     }
 
     if (
@@ -582,27 +1119,32 @@ export default function App() {
       Number.isFinite(numericWhatIfAmount) &&
       numericWhatIfAmount > 0
     ) {
-      return {
+      const displayCode = getEffectiveCurrency(series.currency)
+      lines.push({
         price: selectedCandle.close,
         color: '#F59E0B',
-        title: `What-If Entry: ${formatPrice(selectedCandle.close, series.currency)} (${formatMoney(numericWhatIfAmount, series.currency)})`,
+        title: `What-If Entry: ${formatDisplayMoney(selectedCandle.close, series.currency)} (${formatDisplayMoney(numericWhatIfAmount, displayCode, { alreadyConverted: true, targetCode: displayCode, kind: 'amount' })})`,
         dashed: true,
-      }
+      })
     }
 
-    const matchingWalletPos = wallet.openPositions.find(
-      (p) => p.symbol.toLowerCase() === series.symbol.toLowerCase(),
-    )
-    if (matchingWalletPos) {
-      return {
-        price: matchingWalletPos.entryPrice,
-        color: '#10B981',
-        title: `Practice Entry: ${formatPrice(matchingWalletPos.entryPrice, matchingWalletPos.currency)} (${formatMoney(matchingWalletPos.amount, matchingWalletPos.currency)})`,
+    const activeKey = canonicalHighlightSymbol(series.symbol)
+    for (const pos of wallet.openPositions) {
+      if (canonicalHighlightSymbol(pos.symbol) !== activeKey) continue
+      const invested = pos.investedAmount ?? pos.amount
+      const shortDate = formatIsoDateShort(pos.entryDate, false)
+      const isTM = getPositionMode(pos) === 'time-machine'
+      lines.push({
+        price: pos.entryPrice,
+        color: isTM ? '#A78BFA' : '#10B981',
+        title: isTM
+          ? `Time-Machine · ${formatDisplayMoney(invested, pos.currency, { kind: 'amount' })} · ${shortDate}`
+          : `Live · Bought ${formatDisplayMoney(invested, pos.currency, { kind: 'amount' })} · ${shortDate}`,
         dashed: true,
-      }
+      })
     }
 
-    return null
+    return lines
   }, [
     series,
     replayOpenPos,
@@ -612,373 +1154,798 @@ export default function App() {
     selectedCandle,
     numericWhatIfAmount,
     wallet.openPositions,
+    formatDisplayMoney,
+    getEffectiveCurrency,
   ])
 
   const canStartReplay = Boolean(series && !loading && series.candles.length >= 40)
   const currencyKey: '$' | '₹' = series?.currency === '₹' ? '₹' : '$'
 
+  const isIndian = isIndiaDelayed(
+    series?.symbol ?? symbol,
+    series?.isDelayed30d ?? series?.isLagged,
+    series?.assetType,
+  )
+  const seriesAsOfIso =
+    series?.asOfDate ?? (executionBar ? formatUnixToIsoDate(executionBar.time) : null)
+  const seriesAsOfShort = formatLagShortDate(seriesAsOfIso)
+
+  const displayedPrice = replayEdgeBar
+    ? replayEdgeBar.close
+    : (activeLiveTick?.close ?? series?.latestPrice ?? 0)
+  const displayedChangePct = useMemo(() => {
+    if (replayEdgeBar) return replayEdgeBar.pctChange
+    if (activeLiveTick && series && series.candles.length > 0) {
+      if (chartMode === 'line') {
+        const firstClose = series.candles[0].close
+        return firstClose > 0
+          ? ((activeLiveTick.close - firstClose) / firstClose) * 100
+          : (series.rangeChangePct ?? series.changePct)
+      }
+      const prevClose = series.previousClose
+      if (prevClose > 0) {
+        return ((activeLiveTick.close - prevClose) / prevClose) * 100
+      }
+    }
+    return chartMode === 'line'
+      ? (series?.rangeChangePct ?? series?.changePct ?? 0)
+      : (series?.changePct ?? 0)
+  }, [replayEdgeBar, activeLiveTick, series, chartMode])
+  const isPositive = displayedChangePct >= 0
+  const activeDisplaySymbol = series?.displaySymbol || symbolLabel
+
+  const benchmarkShortLabel = (() => {
+    const assetType = series?.assetType
+    const upper = symbol.toUpperCase()
+    if (assetType === 'IN' || upper.endsWith('.NS') || upper.endsWith('.BO')) {
+      return 'Nifty 50'
+    }
+    if (
+      assetType === 'CRYPTO' ||
+      assetType === 'DEX' ||
+      upper.startsWith('DEX:') ||
+      upper.endsWith('USDT') ||
+      upper.endsWith('-USD')
+    ) {
+      return 'BTC'
+    }
+    return 'S&P 500'
+  })()
+
+  const badge = series
+    ? categoryBadge(series.assetType, series.isLagged)
+    : categoryBadge('US', false)
+
   return (
-    <div className="min-h-screen flex flex-col text-[#E6EEF9]">
+    <div className="min-h-screen flex flex-col bg-[#070B14] text-[#F1F5F9] overflow-x-clip">
       <TopHeader
-        symbol={symbol}
-        displayLabel={symbolLabel}
-        chartMode={chartMode}
-        interval={interval}
-        selectedRange={selectedRange}
-        series={series}
-        loading={loading}
-        error={error}
-        showAnomalies={showAnomalies}
-        showBenchmark={showBenchmark}
-        benchmarkLoading={benchmarkLoading}
-        isReplayOpen={isReplayOpen}
-        replayEdgeBar={replayEdgeBar}
-        canStartReplay={canStartReplay}
+        viewMode={viewMode}
+        activeDisplaySymbol={activeDisplaySymbol}
+        loading={viewMode === 'home' ? homeLoading : loading}
         focusSearchNonce={focusSearchNonce}
-        onSelectSymbol={handleSelectSymbol}
-        onChangeChartMode={handleChangeChartMode}
-        onSelectInterval={handleSelectInterval}
-        onSelectRange={handleSelectRange}
-        onToggleAnomalies={() => setShowAnomalies((prev) => !prev)}
-        onToggleBenchmark={() => setShowBenchmark((prev) => !prev)}
-        onToggleReplay={handleToggleReplay}
-        onRefresh={() => setRefreshNonce((n) => n + 1)}
+        onGoHome={() => navigateHome(true)}
+        onOpenLearn={() => navigateLearn(true)}
+        onOpenWallet={jumpToBoughtShares}
+        onSelectSymbol={(sym, label) => handleSelectSymbol(sym, label, true)}
+        onRefresh={() => {
+          if (viewMode === 'home') {
+            setHomeRefreshNonce((n) => n + 1)
+          } else {
+            setRefreshNonce((n) => n + 1)
+          }
+        }}
       />
 
-      {/* SEBI 30-Day Educational Lag Banner for Indian .NS / .BO Equities */}
-      {series?.isLagged && (
-        <div className="px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>
-              <strong className="font-semibold text-amber-300">
-                30-Day Educational Lag Active
-              </strong>{' '}
-              — Indian equity data is capped at 30 days ago for historical chart study.
-            </span>
-          </div>
-          {series.notice && (
-            <span className="inline-flex items-center gap-1 text-[11px] font-num bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded text-amber-200">
-              <Info className="w-3 h-3 shrink-0" />
-              {series.notice}
-            </span>
-          )}
+      {serverOffline && (
+        <div className="max-w-[1480px] w-full mx-auto px-4 sm:px-6 pt-2.5">
+          <StatusBanner
+            variant="offline"
+            retrying={retryingServer}
+            onRetry={handleRetryServer}
+          />
         </div>
       )}
 
-      {/* Non-lag fallback notice */}
-      {!series?.isLagged && series?.notice && (
-        <div className="px-4 py-1.5 bg-sky-500/10 border-b border-sky-500/30 text-sky-200 text-xs flex items-center gap-2">
-          <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-          <span>{series.notice}</span>
-        </div>
-      )}
+      {viewMode === 'learn' ? (
+        <LearnersGuide
+          onTryLiveChart={(sym) => handleSelectSymbol(sym || symbol || 'NVDA', undefined, true)}
+        />
+      ) : viewMode === 'home' ? (
+        <HomeScreen
+          homeFeed={homeFeed}
+          homeLoading={homeLoading || (!backendReady && !serverOffline)}
+          homeError={wakeError || homeError}
+          serverOffline={serverOffline}
+          isWakingBackend={isWakingBackend}
+          highlights={highlights}
+          customQuotes={customQuotes}
+          wallet={wallet}
+          onOpenAsset={(sym, label) => handleSelectSymbol(sym, label, true)}
+          onToggleHighlight={handleToggleHighlightItem}
+          onFocusSearch={() => setFocusSearchNonce((n) => n + 1)}
+          onJumpToReplay={() => {
+            setChartMode('candles')
+            setPendingReplayLaunch(true)
+            handleSelectSymbol(symbol || 'NVDA', undefined, true)
+          }}
+          onOpenWallet={jumpToBoughtShares}
+          onSellPosition={handleSellFromHome}
+          onRetryHome={() => {
+            if (!backendReady) setWakeNonce((n) => n + 1)
+            else setHomeRefreshNonce((n) => n + 1)
+          }}
+        />
+      ) : (
+        <div className="relative flex-1 overflow-x-clip">
+          {/* Soft Dynamic Ambient Mood Glow */}
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-[920px] h-[420px] rounded-full blur-[130px] transition-colors duration-700 ${
+              isPositive ? 'bg-emerald-500/[0.08]' : 'bg-rose-500/[0.08]'
+            }`}
+          />
 
-      {/* Main Split Terminal: Floating Glass Chart Module (~68%) + Inspector Module (~32%) */}
-      <main className="p-3 flex flex-col lg:flex-row gap-3 max-w-[1704px] w-full mx-auto lg:h-[calc(100vh-112px)] lg:min-h-[620px] lg:max-h-[860px]">
-        {/* Left Chart Stage (~68%) */}
-        <section className="surface-panel rounded-2xl overflow-hidden flex-1 lg:flex-[68_1_0%] min-w-0 min-h-[480px] lg:min-h-0 flex flex-col relative">
-          <div className="flex-1 min-h-0 relative">
-            {wakeError && !backendReady ? (
-              <div className="h-full flex flex-col items-center justify-center p-6 text-center">
-                <div className="w-11 h-11 rounded-full bg-amber-500/12 border border-amber-400/30 flex items-center justify-center mb-3">
-                  <Clock className="w-5 h-5 text-amber-400" />
-                </div>
-                <h2 className="text-sm font-semibold text-[#E6EEF9]">
-                  Backend server is still waking up
-                </h2>
-                <p className="text-xs text-[#8DA2C0] mt-1 max-w-md">
-                  {wakeError} Free cloud instances sleep after inactivity — click below to retry.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setWakeNonce((n) => n + 1)}
-                  className="surface-pill-active interactive-lift mt-4 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Retry Connection
-                </button>
+          <div className="relative max-w-[1480px] w-full mx-auto px-4 sm:px-6 pt-3 pb-6 space-y-4">
+            {/* Stale-Cache Fallback Banner when live chart feed paused */}
+            {!serverOffline && (series?.stale || series?.staleFallback) && (
+              <StatusBanner
+                variant="stale"
+                fetchedAt={series.fetchedAt}
+                retrying={loading}
+                onRetry={() => setRefreshNonce((n) => n + 1)}
+              />
+            )}
+
+            {/* Quiet Notice Pill (if backend returns a helpful notice, e.g., India 30D lag auto-switch) */}
+            {series?.notice && (
+              <div className="rounded-2xl bg-sky-500/[0.08] border border-sky-400/20 px-3.5 py-2 flex items-center gap-2 text-xs text-sky-200">
+                <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" strokeWidth={1.75} />
+                <span>{series.notice}</span>
               </div>
-            ) : error ? (
-              <div className="h-full flex flex-col items-center justify-center p-6 text-center">
-                <div className="w-11 h-11 rounded-full bg-rose-500/12 border border-rose-400/30 flex items-center justify-center mb-3">
-                  <AlertCircle className="w-5 h-5 text-[#F43F5E]" />
-                </div>
-                <h2 className="text-sm font-semibold text-[#E6EEF9]">
-                  Could not load {symbolLabel} ({interval})
-                </h2>
-                <p className="text-xs text-[#8DA2C0] mt-1 max-w-md">{error}</p>
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setFocusSearchNonce((n) => n + 1)}
-                    className="surface-glow-amber interactive-lift inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium text-amber-200"
-                  >
-                    <Search className="w-3.5 h-3.5" />
-                    Did you mean to search stocks &amp; DEX pools? Type in the search bar and pick from live suggestions.
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRefreshNonce((n) => n + 1)}
-                    className="surface-pill-active interactive-lift inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Try Again
-                  </button>
-                </div>
-              </div>
-            ) : series && displayedCandles.length > 0 ? (
-              <>
-                <CandleChart
-                  symbol={series.symbol}
-                  displaySymbol={series.displaySymbol || series.symbol}
-                  chartMode={chartMode}
-                  interval={series.interval}
-                  activeRange={series.range ?? activeRange}
-                  rangeChangePct={series.rangeChangePct}
-                  currency={series.currency}
-                  candles={displayedCandles}
-                  selectedCandle={selectedCandle}
-                  showAnomalies={showAnomalies}
-                  activeTab={activeTab}
-                  priceLineOverlay={activePriceLine}
-                  showBenchmark={showBenchmark}
-                  benchmark={benchmark}
-                  isReplayActive={isBlindReplayActive}
-                  isPickingReplayCutoff={isPickingReplayCutoff}
-                  onSelectCandle={handleSelectCandle}
-                />
-                {loading && (
-                  <div className="pointer-events-none absolute inset-0 bg-[#070D1A]/50 backdrop-blur-[2px] flex items-center justify-center z-20">
-                    <div className="surface-panel px-4 py-2 rounded-xl text-xs font-num text-[#E6EEF9] flex items-center gap-2">
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-400" />
-                      Loading {symbolLabel} · {activeRange ?? interval}…
+            )}
+
+            {/* One-Frame Split Chart Workspace (fits cleanly inside standard laptop viewport) */}
+            <main className="flex flex-col lg:flex-row gap-4 items-stretch lg:h-[calc(100vh-76px)] lg:min-h-[500px] lg:max-h-[calc(100vh-76px)]">
+              {/* Left Chart Card (~66%) */}
+              <section className="glass-card rounded-[20px] p-3.5 flex-1 lg:flex-[66_1_0%] min-w-0 min-h-[480px] lg:min-h-0 flex flex-col gap-2.5">
+                {/* Compact Single-Row Asset Header */}
+                <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div
+                      className={`w-9 h-9 rounded-xl bg-gradient-to-br border flex items-center justify-center font-display text-xs font-bold shrink-0 ${avatarTone(
+                        series?.symbol || symbol,
+                      )}`}
+                    >
+                      {monogramText(activeDisplaySymbol)}
+                    </div>
+
+                    <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <h1 className="font-display text-lg font-bold tracking-[-0.03em] text-white truncate max-w-[190px] sm:max-w-[260px]">
+                        {series?.displayName || activeDisplaySymbol}
+                      </h1>
+                      <span className="text-xs font-medium text-[#64748B]">
+                        {activeDisplaySymbol}
+                      </span>
+                      <span
+                        title={badge.title}
+                        className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${badge.tone}`}
+                      >
+                        {badge.label}
+                      </span>
+                      {isBinanceLive && !isBlindReplayActive && (
+                        <span
+                          title="Streaming real-time 1-second trades via Binance WebSocket"
+                          className="inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wide px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 shrink-0"
+                        >
+                          <span className="relative flex h-1.5 w-1.5">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                            <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
+                          </span>
+                          LIVE
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleToggleHighlightCurrent}
+                        title={
+                          isCurrentHighlighted
+                            ? 'Remove from Your Favorites on Home'
+                            : 'Pin to Your Favorites on Home'
+                        }
+                        aria-pressed={isCurrentHighlighted}
+                        className={`rounded-full px-3 py-1 text-xs inline-flex items-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
+                          isCurrentHighlighted
+                            ? 'bg-amber-400/15 border-amber-400/40 text-amber-300 font-semibold shadow-[0_0_14px_rgba(251,191,36,0.16)]'
+                            : 'bg-white/[0.06] border-white/[0.14] text-white/80 hover:bg-white/[0.12] hover:text-white font-medium'
+                        }`}
+                      >
+                        <Star
+                          className={`w-3.5 h-3.5 ${isCurrentHighlighted ? 'fill-current' : ''}`}
+                          strokeWidth={1.75}
+                        />
+                        <span>{isCurrentHighlighted ? 'Pinned' : 'Pin to Home'}</span>
+                      </button>
+                      {replayEdgeBar && (
+                        <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/25">
+                          Replay
+                        </span>
+                      )}
                     </div>
                   </div>
-                )}
-              </>
-            ) : (
-              <div className="h-full flex flex-col items-center justify-center gap-2.5 px-6 text-center">
-                <div className="flex items-center gap-2.5 text-xs font-num text-[#8DA2C0]">
-                  <RefreshCw className="w-4 h-4 animate-spin text-sky-400" />
-                  <span>
-                    {isWakingBackend
-                      ? 'Waking up free backend server (first load can take 30–60s)...'
-                      : `Fetching ${symbolLabel} candles (${activeRange ?? interval})…`}
-                  </span>
+
+                  {/* Inline Live Price & Plain-English Change Pill */}
+                  <div className="flex items-baseline flex-wrap gap-2 shrink-0">
+                    {series ? (
+                      <>
+                        <span
+                          className={`font-display text-2xl font-bold tracking-[-0.03em] tabular-nums leading-none transition-colors duration-300 ${
+                            liveTickFlash === 'up'
+                              ? 'text-emerald-300'
+                              : liveTickFlash === 'down'
+                                ? 'text-rose-300'
+                                : 'text-white'
+                          }`}
+                        >
+                          {formatDisplayMoney(displayedPrice, series.currency)}
+                        </span>
+                        {isConverted(series.currency) && (
+                          <span
+                            title={`Converted from ${normalizeCurrencyCode(series.currency)} using daily reference FX`}
+                            className="text-[10px] font-medium text-[#94A3B8] bg-white/[0.05] border border-white/[0.08] rounded-full px-1.5 py-0.5 cursor-help"
+                          >
+                            {getEffectiveCurrency(series.currency)}
+                          </span>
+                        )}
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold tabular-nums ${
+                            isPositive
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-300'
+                          }`}
+                        >
+                          <span>{isPositive ? 'Up' : 'Down'}</span>
+                          <span>{Math.abs(displayedChangePct).toFixed(2)}%</span>
+                          <span className="opacity-75 font-normal hidden sm:inline">
+                            {replayEdgeBar
+                              ? 'bar'
+                              : chartMode === 'line'
+                                ? isIndian
+                                  ? `· ${series.range ?? selectedRange} (${seriesAsOfShort})`
+                                  : `· ${series.range ?? selectedRange}`
+                                : isIndian
+                                  ? `· ${seriesAsOfShort}`
+                                  : 'today'}
+                          </span>
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-xs text-[#64748B]">
+                        {loading ? 'Loading price…' : '—'}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                {isWakingBackend && (
-                  <p className="text-[11px] text-[#6F86AA] max-w-sm">
-                    Render&apos;s free tier sleeps after idle periods. Charts will load
-                    automatically as soon as the API finishes starting.
-                  </p>
+
+                {/* Compact Single-Row Control Bar */}
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06] overflow-x-auto no-scrollbar whitespace-nowrap shrink-0">
+                  {/* Left: [Line | Candles] + Timeframe / Range Pills */}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <div
+                      className="glass-inset inline-flex items-center p-0.5 rounded-full shrink-0"
+                      role="group"
+                      aria-label="Chart style"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleChangeChartMode('line')}
+                        className={`h-7 px-2.5 rounded-full inline-flex items-center gap-1 text-[11px] transition-all ${
+                          chartMode === 'line'
+                            ? 'glass-pill-active'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        <TrendingUp className="w-3 h-3" strokeWidth={1.75} />
+                        <span>Line</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeChartMode('candles')}
+                        className={`h-7 px-2.5 rounded-full inline-flex items-center gap-1 text-[11px] transition-all ${
+                          chartMode === 'candles'
+                            ? 'glass-pill-active'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        <CandlestickChart className="w-3 h-3" strokeWidth={1.75} />
+                        <span>Candles</span>
+                      </button>
+                    </div>
+
+                    {chartMode === 'line' ? (
+                      <div
+                        className="glass-inset inline-flex items-center p-0.5 rounded-full shrink-0"
+                        role="group"
+                        aria-label="Time range"
+                      >
+                        {LINE_RANGES.map((rk) => {
+                          const active = selectedRange === rk
+                          const isLaggedIntraday =
+                            isIndian && (rk === '1H' || rk === '4H' || rk === '1D')
+                          return (
+                            <button
+                              key={rk}
+                              type="button"
+                              onClick={() => handleSelectRange(rk)}
+                              title={
+                                isLaggedIntraday
+                                  ? 'Uses 1-hour bars inside the 30-day Indian practice window'
+                                  : `Show ${rk} price history`
+                              }
+                              className={`h-7 px-2 rounded-full text-[11px] tabular-nums transition-all ${
+                                active
+                                  ? 'glass-pill-active'
+                                  : isLaggedIntraday
+                                    ? 'text-[#64748B] hover:text-[#CBD5E1]'
+                                    : 'text-[#94A3B8] hover:text-white'
+                              }`}
+                            >
+                              {rk}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <div
+                        className="glass-inset inline-flex items-center p-0.5 rounded-full shrink-0"
+                        role="group"
+                        aria-label="Candle timeframe"
+                      >
+                        {TIMEFRAMES.map((tf) => {
+                          const active = (series?.interval ?? interval) === tf.key
+                          return (
+                            <button
+                              key={tf.key}
+                              type="button"
+                              onClick={() => handleSelectInterval(tf.key)}
+                              className={`h-7 px-2 rounded-full text-[11px] tabular-nums transition-all ${
+                                active
+                                  ? 'glass-pill-active'
+                                  : 'text-[#94A3B8] hover:text-white'
+                              }`}
+                            >
+                              {tf.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right: Compare · Practice Replay · Measure · Trend Line · Big Moves */}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowBenchmark((prev) => !prev)}
+                      disabled={!series || loading}
+                      title={`Compare performance against ${benchmarkShortLabel}`}
+                      className={`h-7 px-2.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 border transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
+                        showBenchmark
+                          ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
+                          : 'bg-white/[0.04] border-white/[0.08] text-[#CBD5E1] hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      {benchmarkLoading ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-sky-400" strokeWidth={1.75} />
+                      ) : (
+                        <GitCompareArrows className="w-3 h-3" strokeWidth={1.75} />
+                      )}
+                      <span>vs {benchmarkShortLabel}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMeasureActive(false)
+                        handleToggleReplay()
+                      }}
+                      disabled={!canStartReplay && !isReplayOpen}
+                      title={
+                        !canStartReplay && !isReplayOpen
+                          ? 'Needs at least 40 bars to start Practice Replay'
+                          : 'Practice Replay — hide future bars and step forward one candle at a time'
+                      }
+                      className={`h-7 px-2.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 border transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
+                        isReplayOpen
+                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                          : 'bg-white/[0.04] border-white/[0.08] text-[#CBD5E1] hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      <PlayCircle className="w-3 h-3" strokeWidth={1.75} />
+                      <span>Replay</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsMeasureActive((prev) => !prev)}
+                      disabled={!series || loading}
+                      title="2-Click Dip Ruler — measure % change, price delta & duration between any two points"
+                      className={`h-7 px-2.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 border transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
+                        isMeasureActive
+                          ? 'bg-sky-400/15 border-sky-400/40 text-sky-300'
+                          : 'bg-white/[0.04] border-white/[0.08] text-[#CBD5E1] hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      <Ruler className="w-3 h-3" strokeWidth={1.75} />
+                      <span>Measure</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowTrendLine((prev) => !prev)}
+                      disabled={!series || loading || displayedCandles.length < 20}
+                      title="20-bar average price — smooths daily noise so you can see the overall direction"
+                      className={`h-7 px-2.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 border transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
+                        showTrendLine
+                          ? 'bg-sky-400/15 border-sky-400/40 text-sky-300'
+                          : 'bg-white/[0.04] border-white/[0.08] text-[#CBD5E1] hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      <Activity className="w-3 h-3" strokeWidth={1.75} />
+                      <span>Trend Line</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowAnomalies((prev) => !prev)}
+                      title="Highlight unusually big price or volume moves on the chart"
+                      className={`h-7 px-2.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 border transition-all ${
+                        showAnomalies
+                          ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                          : 'bg-white/[0.04] border-white/[0.08] text-[#94A3B8] hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      <Zap className="w-3 h-3" strokeWidth={1.75} />
+                      <span className="tabular-nums">
+                        Big Moves{series ? ` (${series.anomalyCount})` : ''}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Flexible Chart Viewport fills exact remaining height cleanly */}
+                <div className="flex-1 min-h-[340px] rounded-[14px] overflow-hidden border border-white/[0.07] bg-[#070C17] relative">
+                  {wakeError && !backendReady ? (
+                    <div className="h-full flex flex-col items-center justify-center p-6 text-center">
+                      <Clock className="w-6 h-6 text-amber-400 mb-3" strokeWidth={1.75} />
+                      <h2 className="font-display text-base font-bold text-white">
+                        Server is waking up
+                      </h2>
+                      <p className="text-xs text-[#94A3B8] mt-1.5 max-w-md">
+                        {wakeError} Free servers pause when idle — click below to reconnect.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setWakeNonce((n) => n + 1)}
+                        className="mt-4 inline-flex items-center gap-2 px-4 h-9 rounded-full bg-white text-[#070B14] text-xs font-semibold hover:bg-slate-100 transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        Try Again
+                      </button>
+                    </div>
+                  ) : error ? (
+                    <div className="h-full flex flex-col items-center justify-center p-6 text-center">
+                      <AlertCircle className="w-6 h-6 text-rose-400 mb-3" strokeWidth={1.75} />
+                      <h2 className="font-display text-base font-bold text-white">
+                        Couldn&apos;t load {symbolLabel}
+                      </h2>
+                      <p className="text-xs text-[#94A3B8] mt-1.5 max-w-md leading-relaxed">
+                        {error}
+                      </p>
+                      <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setFocusSearchNonce((n) => n + 1)}
+                          className="inline-flex items-center gap-1.5 px-4 h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-xs font-medium text-white transition-colors"
+                        >
+                          <Search className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          Search another asset
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRefreshNonce((n) => n + 1)}
+                          className="inline-flex items-center gap-1.5 px-4 h-9 rounded-full bg-white text-[#070B14] text-xs font-semibold hover:bg-slate-100 transition-colors"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          Try Again
+                        </button>
+                      </div>
+                    </div>
+                  ) : series && displayedCandles.length > 0 ? (
+                    <>
+                      <CandleChart
+                        symbol={series.symbol}
+                        displaySymbol={series.displaySymbol || series.symbol}
+                        assetType={series.assetType}
+                        chartMode={chartMode}
+                        interval={series.interval}
+                        activeRange={series.range ?? activeRange}
+                        rangeChangePct={series.rangeChangePct}
+                        currency={series.currency}
+                        candles={displayedCandles}
+                        selectedCandle={selectedCandle}
+                        showAnomalies={showAnomalies}
+                        activeTab={activeTab}
+                        priceLineOverlays={activePriceLines}
+                        showBenchmark={showBenchmark}
+                        benchmark={benchmark}
+                        isReplayActive={isBlindReplayActive}
+                        isPickingReplayCutoff={isPickingReplayCutoff}
+                        liveTick={activeLiveTick}
+                        isMeasureActive={isMeasureActive}
+                        onExitMeasure={() => setIsMeasureActive(false)}
+                        showTrendLine={showTrendLine}
+                        onSelectCandle={handleSelectCandle}
+                      />
+                      {loading && (
+                        <div className="pointer-events-none absolute inset-0 bg-[#070B14]/60 backdrop-blur-[2px] flex items-center justify-center z-20">
+                          <div className="px-4 py-2 rounded-full bg-[#0D1322]/95 border border-white/[0.12] text-xs font-medium text-white flex items-center gap-2 shadow-xl">
+                            <RefreshCw
+                              className="w-3.5 h-3.5 animate-spin text-sky-400"
+                              strokeWidth={1.75}
+                            />
+                            Loading {activeDisplaySymbol}…
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="h-full flex flex-col items-center justify-center gap-2.5 px-6 text-center">
+                      <RefreshCw
+                        className="w-5 h-5 animate-spin text-sky-400"
+                        strokeWidth={1.75}
+                      />
+                      <span className="text-xs text-[#94A3B8]">
+                        {isWakingBackend
+                          ? 'Waking up free backend server (first load can take 30–60s)…'
+                          : `Loading ${symbolLabel}…`}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Floating Practice Replay Controls */}
+                {isReplayOpen && series && (
+                  <BarReplayControls
+                    currency={currencyKey}
+                    currentIndex={replayIndex}
+                    totalBars={series.candles.length}
+                    edgeBar={replayEdgeBar}
+                    isPlaying={replayPlaying}
+                    speed={replaySpeed}
+                    isPickingCutoff={isPickingReplayCutoff}
+                    openPosition={replayOpenPos}
+                    closedResult={replayClosedResult}
+                    onTogglePickCutoff={() => setIsPickingReplayCutoff((v) => !v)}
+                    onRandomBlindDate={startRandomBlindDate}
+                    onStepBack={stepReplayBack}
+                    onStepNext={stepReplayForward}
+                    onTogglePlay={() => setReplayPlaying((p) => !p)}
+                    onChangeSpeed={setReplaySpeed}
+                    onExitReplay={exitReplay}
+                    onSimulateBuy={handleReplaySimulateBuy}
+                    onClosePosition={handleReplayClosePosition}
+                    onLogClosedToWallet={handleLogReplayToWallet}
+                    onDismissClosedResult={() => setReplayClosedResult(null)}
+                  />
                 )}
-              </div>
-            )}
-          </div>
+              </section>
 
-          {/* Floating Replay Control Bar beneath the chart when active */}
-          {isReplayOpen && series && (
-            <BarReplayControls
-              currency={currencyKey}
-              currentIndex={replayIndex}
-              totalBars={series.candles.length}
-              edgeBar={replayEdgeBar}
-              isPlaying={replayPlaying}
-              speed={replaySpeed}
-              isPickingCutoff={isPickingReplayCutoff}
-              openPosition={replayOpenPos}
-              closedResult={replayClosedResult}
-              onTogglePickCutoff={() => setIsPickingReplayCutoff((v) => !v)}
-              onRandomBlindDate={startRandomBlindDate}
-              onStepBack={stepReplayBack}
-              onStepNext={stepReplayForward}
-              onTogglePlay={() => setReplayPlaying((p) => !p)}
-              onChangeSpeed={setReplaySpeed}
-              onExitReplay={exitReplay}
-              onSimulateBuy={handleReplaySimulateBuy}
-              onClosePosition={handleReplayClosePosition}
-              onLogClosedToWallet={handleLogReplayToWallet}
-              onDismissClosedResult={() => setReplayClosedResult(null)}
-            />
-          )}
-        </section>
-
-        {/* Right Interactive Inspector (~32%): Floating Glass Module with Recessed Tab Track */}
-        <aside className="surface-panel rounded-2xl overflow-hidden w-full lg:flex-[32_1_0%] lg:max-w-[460px] lg:min-w-[360px] flex flex-col min-h-0">
-          <div className="p-2.5 border-b border-blue-400/15 shrink-0">
-            <div className="surface-inset grid grid-cols-3 gap-1 p-1 rounded-xl">
-              <button
-                type="button"
-                onClick={() => setActiveTab('xray')}
-                className={`py-2 px-2 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-all duration-150 ${
-                  activeTab === 'xray'
-                    ? 'surface-pill-active'
-                    : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
-                }`}
-              >
-                <Microscope className="w-3.5 h-3.5 text-sky-300 shrink-0" />
-                <span className="truncate">X-Ray</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('whatif')
-                  setShowWhatIfLine(true)
-                }}
-                className={`py-2 px-2 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-all duration-150 ${
-                  activeTab === 'whatif'
-                    ? 'surface-pill-active'
-                    : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
-                }`}
-              >
-                <Calculator className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                <span className="truncate">What-If</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('wallet')}
-                className={`py-2 px-2 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-all duration-150 ${
-                  activeTab === 'wallet'
-                    ? 'surface-pill-active'
-                    : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
-                }`}
-              >
-                <Wallet className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
-                <span className="truncate">Wallet</span>
-                {wallet.openPositions.length > 0 && (
-                  <span className="font-num text-[9px] px-1 rounded-full bg-emerald-500/20 text-[#10B981]">
-                    {wallet.openPositions.length}
-                  </span>
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-4">
-            {activeTab === 'wallet' && series && executionBar ? (
-              <PracticeWallet
-                symbol={series.symbol}
-                displaySymbol={series.displaySymbol || series.symbol}
-                assetType={series.assetType}
-                currency={currencyKey}
-                interval={series.interval}
-                executionBar={executionBar}
-                isReplayActive={isBlindReplayActive}
-                wallet={wallet}
-                onOpenPosition={handleWalletOpenPosition}
-                onClosePosition={handleWalletClosePosition}
-                onResetWallet={handleWalletReset}
-                onSelectSymbol={handleSelectSymbol}
-              />
-            ) : selectedCandle && series ? (
-              activeTab === 'xray' ? (
-                <CandleXRay
-                  symbol={series.symbol}
-                  candle={selectedCandle}
-                  isLatestBar={latestDisplayedTime === selectedCandle.time}
-                  interval={series.interval}
-                  currency={series.currency}
-                  anomalies={anomalies}
-                  onSelectCandle={handleSelectCandle}
-                  onOpenSimulator={() => {
-                    setActiveTab('whatif')
-                    setShowWhatIfLine(true)
-                  }}
-                />
-              ) : isBlindReplayActive ? (
-                <div className="surface-glow-amber rounded-xl p-4 text-center space-y-2.5">
-                  <EyeOff className="w-5 h-5 text-amber-300 mx-auto" />
-                  <p className="text-xs font-semibold text-[#E6EEF9]">
-                    What-If Simulator paused during Blind Replay
-                  </p>
-                  <p className="text-[11px] text-[#8DA2C0] leading-relaxed">
-                    To prevent spoiling future prices, use the{' '}
-                    <strong className="text-emerald-300">Simulate Buy</strong> controls in
-                    the Replay bar below the chart (or switch to the{' '}
-                    <strong className="text-[#10B981]">Practice Wallet</strong> tab).
-                  </p>
-                  <button
-                    type="button"
-                    onClick={exitReplay}
-                    className="surface-pill-active interactive-lift px-3 py-1.5 rounded-lg text-xs font-medium"
+              {/* Right Interactive Inspector Card (~34%) — matches Chart height cleanly */}
+              <aside className="glass-card rounded-[20px] w-full lg:flex-[34_1_0%] lg:max-w-[440px] lg:min-w-[345px] flex flex-col overflow-hidden min-h-0">
+                {/* Recessed Pill Tab Bar */}
+                <div className="p-2.5 border-b border-white/[0.07] shrink-0">
+                  <div
+                    className="glass-inset grid grid-cols-3 gap-1 p-1 rounded-full"
+                    role="tablist"
+                    aria-label="Chart inspector"
                   >
-                    Exit Blind Replay
-                  </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'xray'}
+                      onClick={() => setActiveTab('xray')}
+                      className={`h-7 rounded-full text-xs inline-flex items-center justify-center gap-1.5 transition-all ${
+                        activeTab === 'xray'
+                          ? 'glass-pill-active'
+                          : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                      <span className="truncate">Why Moved</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'whatif'}
+                      onClick={() => {
+                        setActiveTab('whatif')
+                        setShowWhatIfLine(true)
+                      }}
+                      className={`h-7 rounded-full text-xs inline-flex items-center justify-center gap-1.5 transition-all ${
+                        activeTab === 'whatif'
+                          ? 'glass-pill-active'
+                          : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      <Calculator className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                      <span>What-If</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'wallet'}
+                      onClick={() => setActiveTab('wallet')}
+                      className={`h-7 rounded-full text-xs inline-flex items-center justify-center gap-1.5 transition-all ${
+                        activeTab === 'wallet'
+                          ? 'glass-pill-active'
+                          : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      <Wallet className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                      <span className="truncate">Play Money</span>
+                      {wallet.openPositions.length > 0 && (
+                        <span
+                          className={`text-[10px] font-bold tabular-nums ${
+                            activeTab === 'wallet' ? 'text-emerald-700' : 'text-emerald-400'
+                          }`}
+                        >
+                          {wallet.openPositions.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
                 </div>
-              ) : (
-                <WhatIfSimulator
-                  symbol={series.symbol}
-                  interval={series.interval}
-                  activeRange={series.range ?? activeRange}
-                  currency={series.currency}
-                  entryCandle={selectedCandle}
-                  amountInput={whatIfAmountInput}
-                  onAmountInputChange={setWhatIfAmountInput}
-                  showPriceLine={showWhatIfLine}
-                  onTogglePriceLine={setShowWhatIfLine}
-                />
-              )
+
+                {/* Scrollable Inspector Body */}
+                <div className="flex-1 overflow-y-auto p-4">
+                  {activeTab === 'wallet' && series && executionBar ? (
+                    <PracticeWallet
+                      symbol={series.symbol}
+                      displaySymbol={series.displaySymbol || series.symbol}
+                      displayName={series.displayName || series.displaySymbol || series.symbol}
+                      assetType={series.assetType}
+                      currency={currencyKey}
+                      interval={series.interval}
+                      asOfDate={seriesAsOfIso}
+                      isDelayed30d={isIndian}
+                      executionBar={executionBar}
+                      selectedCandle={selectedCandle}
+                      isReplayActive={isBlindReplayActive}
+                      wallet={wallet}
+                      onOpenPosition={handleWalletOpenPosition}
+                      onClosePosition={handleWalletClosePosition}
+                      onResetWallet={handleWalletReset}
+                      onSelectSymbol={handleSelectSymbol}
+                    />
+                  ) : selectedCandle && series ? (
+                    activeTab === 'xray' ? (
+                      <CandleXRay
+                        symbol={series.symbol}
+                        displaySymbol={series.displaySymbol || series.symbol}
+                        displayName={series.displayName}
+                        assetType={series.assetType}
+                        candle={selectedCandle}
+                        isLatestBar={latestDisplayedTime === selectedCandle.time}
+                        interval={series.interval}
+                        currency={series.currency}
+                        anomalies={anomalies}
+                        onSelectCandle={handleSelectCandle}
+                        onOpenSimulator={() => {
+                          setActiveTab('whatif')
+                          setShowWhatIfLine(true)
+                        }}
+                      />
+                    ) : isBlindReplayActive ? (
+                      <div className="rounded-[18px] bg-white/[0.03] border border-white/[0.07] p-5 text-center space-y-3">
+                        <EyeOff
+                          className="w-5 h-5 text-amber-400 mx-auto"
+                          strokeWidth={1.75}
+                        />
+                        <p className="font-display text-sm font-bold text-white">
+                          What-If is paused during Practice Replay
+                        </p>
+                        <p className="text-xs text-[#94A3B8] leading-relaxed">
+                          Future prices stay hidden while replaying so there are no spoilers. Use
+                          the Buy button under the chart or switch to Play Money.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={exitReplay}
+                          className="px-4 h-8 rounded-full bg-white text-[#070B14] text-xs font-semibold hover:bg-slate-100 transition-colors"
+                        >
+                          Exit Replay
+                        </button>
+                      </div>
+                    ) : (
+                      <WhatIfSimulator
+                        symbol={series.symbol}
+                        interval={series.interval}
+                        activeRange={series.range ?? activeRange}
+                        currency={series.currency}
+                        asOfDate={seriesAsOfIso}
+                        isDelayed30d={isIndian}
+                        entryCandle={selectedCandle}
+                        amountInput={whatIfAmountInput}
+                        onAmountInputChange={setWhatIfAmountInput}
+                        showPriceLine={showWhatIfLine}
+                        onTogglePriceLine={setShowWhatIfLine}
+                      />
+                    )
+                  ) : (
+                    <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4">
+                      <Sparkles
+                        className="w-5 h-5 text-[#64748B] mb-2.5"
+                        strokeWidth={1.75}
+                      />
+                      <p className="text-sm font-medium text-[#CBD5E1]">
+                        {loading
+                          ? 'Reading price history…'
+                          : error
+                            ? 'Pick an asset to inspect'
+                            : 'Click any bar on the chart'}
+                      </p>
+                      <p className="text-xs text-[#64748B] mt-1 leading-relaxed">
+                        See who controlled that move, related news headlines, or test a zero-risk
+                        What-If trade.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </aside>
+            </main>
+
+            {/* About [Company] Dossier Module */}
+            {isBlindReplayActive ? (
+              <section className="glass-card rounded-[22px] px-5 py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-amber-500/12 border border-amber-400/25 flex items-center justify-center shrink-0">
+                    <EyeOff className="w-4 h-4 text-amber-300" strokeWidth={1.75} />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-white">
+                      Company Info Hidden During Practice Replay
+                    </h2>
+                    <p className="text-xs text-[#94A3B8] mt-0.5">
+                      Recent highs, past drops, and news stay tucked away until you exit replay.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={exitReplay}
+                  className="px-4 h-9 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-xs font-semibold text-amber-200 shrink-0 transition-colors"
+                >
+                  Exit Replay &amp; Reveal
+                </button>
+              </section>
             ) : (
-              <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4">
-                <div className="surface-inset w-9 h-9 rounded-xl flex items-center justify-center mb-2.5">
-                  <Microscope className="w-4 h-4 text-[#6F86AA]" />
-                </div>
-                <p className="text-xs font-medium text-[#8DA2C0]">
-                  {loading
-                    ? 'Analyzing candles…'
-                    : error
-                      ? 'Pick a valid symbol to inspect candles'
-                      : 'Select any candle on the chart'}
-                </p>
-                <p className="text-[11px] text-[#6F86AA] mt-1">
-                  Inspect body strength, wick rejections, verified news catalysts, and
-                  practice zero-money entries.
-                </p>
-              </div>
+              <CompanyDossier
+                symbol={series?.displaySymbol || symbolLabel}
+                dossier={dossier}
+                loading={dossierLoading}
+                error={dossierError}
+              />
             )}
           </div>
-        </aside>
-      </main>
-
-      {/* Milestone 2/3: Full-Width Company Dossier (shielded during Blind Replay so zero future spoilers leak!) */}
-      {isBlindReplayActive ? (
-        <section className="px-3 pb-4">
-          <div className="surface-glow-amber max-w-[1680px] mx-auto rounded-2xl px-5 py-6 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
-                <EyeOff className="w-4 h-4 text-amber-300" />
-              </div>
-              <div>
-                <h2 className="text-sm font-semibold text-[#E6EEF9]">
-                  Company Dossier Hidden During Blind Bar Replay
-                </h2>
-                <p className="text-xs text-[#8DA2C0]">
-                  52-week ranges, future drawdowns, and recent catalysts are temporarily
-                  shielded so you can practice reading price action without spoilers.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={exitReplay}
-              className="surface-pill-active interactive-lift px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0"
-            >
-              Exit Replay &amp; Reveal Dossier
-            </button>
-          </div>
-        </section>
-      ) : (
-        <CompanyDossier
-          symbol={series?.displaySymbol || symbolLabel}
-          dossier={dossier}
-          loading={dossierLoading}
-          error={dossierError}
-        />
+        </div>
       )}
 
-      {/* Compliance & TradingView Attribution Footer */}
       <Footer />
+
+      {/* Optional ID + Password Profile Modal */}
+      <ProfileModal />
     </div>
   )
 }

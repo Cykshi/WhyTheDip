@@ -3,7 +3,14 @@ import type {
   CandlesResponse,
   CatalystResponse,
   DossierResponse,
+  FxRatesResponse,
+  HomeFeedResponse,
   IntervalKey,
+  LearnChallengeMarket,
+  LearnChallengeResponse,
+  MarketCardItem,
+  NewsCategory,
+  NewsFeedResponse,
   RangeKey,
   TickerSearchResult,
   WhatIfResponse,
@@ -16,13 +23,102 @@ const RAW_API_BASE =
 
 export const API_BASE = RAW_API_BASE.trim().replace(/\/+$/, '')
 
-async function fetchWithTimeout(
+export const DEFAULT_TIMEOUT_MS = 12_000
+
+export class ApiError extends Error {
+  readonly status: number
+  readonly retryAfterSeconds: number | null
+  readonly isNetworkError: boolean
+  readonly isTimeout: boolean
+
+  constructor(
+    message: string,
+    opts?: {
+      status?: number
+      retryAfterSeconds?: number | null
+      isNetworkError?: boolean
+      isTimeout?: boolean
+    },
+  ) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = opts?.status ?? 0
+    this.retryAfterSeconds = opts?.retryAfterSeconds ?? null
+    this.isNetworkError = Boolean(opts?.isNetworkError)
+    this.isTimeout = Boolean(opts?.isTimeout)
+  }
+}
+
+export function isNetworkApiError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.isNetworkError || err.isTimeout || err.status === 0
+  }
+  return err instanceof TypeError
+}
+
+function parseRetryAfterHeader(res: Response): number | null {
+  const raw = res.headers.get('Retry-After')
+  if (!raw) return null
+  const asNum = Number(raw.trim())
+  if (Number.isFinite(asNum) && asNum > 0) return Math.ceil(asNum)
+  const asDate = Date.parse(raw)
+  if (!Number.isNaN(asDate)) {
+    const diff = Math.ceil((asDate - Date.now()) / 1000)
+    return diff > 0 ? diff : null
+  }
+  return null
+}
+
+async function buildApiErrorFromResponse(res: Response): Promise<ApiError> {
+  let detail: string | null = null
+  try {
+    const data = (await res.json()) as { detail?: unknown }
+    if (typeof data?.detail === 'string' && data.detail.trim()) {
+      detail = data.detail.trim()
+    } else if (Array.isArray(data?.detail) && data.detail.length > 0) {
+      const first = data.detail[0] as { msg?: string } | undefined
+      if (first?.msg) detail = first.msg
+    }
+  } catch {
+    // ignore JSON parse error
+  }
+
+  const retryAfterSeconds = res.status === 429 ? parseRetryAfterHeader(res) : null
+
+  if (res.status === 429) {
+    const fallback = retryAfterSeconds
+      ? `Too many attempts. Please wait ${
+          retryAfterSeconds >= 60
+            ? `${Math.ceil(retryAfterSeconds / 60)} min`
+            : `${retryAfterSeconds} sec`
+        } and try again.`
+      : 'Too many requests right now. Please wait a moment and try again.'
+    return new ApiError(detail || fallback, {
+      status: 429,
+      retryAfterSeconds,
+    })
+  }
+
+  if (res.status === 503 || res.status === 502 || res.status === 504) {
+    return new ApiError(
+      detail || 'Market data feed is temporarily unavailable. Please try again shortly.',
+      { status: res.status },
+    )
+  }
+
+  return new ApiError(detail || `Something went wrong (error ${res.status}).`, {
+    status: res.status,
+  })
+}
+
+export async function apiFetch(
   url: string,
   init: RequestInit = {},
-  timeoutMs = 65_000,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<Response> {
   const controller = new AbortController()
   const externalSignal = init.signal
+  let timedOut = false
 
   const onExternalAbort = () => controller.abort(externalSignal?.reason)
   if (externalSignal) {
@@ -34,11 +130,28 @@ async function fetchWithTimeout(
   }
 
   const timer = window.setTimeout(() => {
+    timedOut = true
     controller.abort(new DOMException('Request timed out', 'TimeoutError'))
   }, timeoutMs)
 
   try {
     return await fetch(url, { ...init, signal: controller.signal })
+  } catch (err: unknown) {
+    // Preserve intentional caller cancellations (e.g., React useEffect unmount)
+    if (externalSignal?.aborted) {
+      throw err
+    }
+    if (timedOut || (err instanceof DOMException && err.name === 'TimeoutError')) {
+      throw new ApiError('The data server took too long to respond. Please try again.', {
+        status: 0,
+        isNetworkError: true,
+        isTimeout: true,
+      })
+    }
+    throw new ApiError("Can't reach the local data server right now.", {
+      status: 0,
+      isNetworkError: true,
+    })
   } finally {
     window.clearTimeout(timer)
     if (externalSignal) {
@@ -47,25 +160,23 @@ async function fetchWithTimeout(
   }
 }
 
-export async function pingHealth(
-  signal?: AbortSignal,
-  timeoutMs = 65_000,
-): Promise<{ status: string; milestone?: string }> {
-  const res = await fetchWithTimeout(`${API_BASE}/api/health`, { signal }, timeoutMs)
+export async function apiRequestJson<T>(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<T> {
+  const res = await apiFetch(url, init, timeoutMs)
   if (!res.ok) {
-    throw new Error(await parseError(res))
+    throw await buildApiErrorFromResponse(res)
   }
-  return (await res.json()) as { status: string; milestone?: string }
+  return (await res.json()) as T
 }
 
-async function parseError(res: Response): Promise<string> {
-  try {
-    const data = (await res.json()) as { detail?: string }
-    if (data?.detail) return data.detail
-  } catch {
-    // ignore JSON parse error
-  }
-  return `Request failed with status ${res.status}`
+export async function pingHealth(
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<{ ok?: boolean; status: string; timestamp?: string; indiaLagDays?: number; milestone?: string }> {
+  return apiRequestJson(`${API_BASE}/api/health`, { signal }, timeoutMs)
 }
 
 export async function searchTickers(
@@ -73,11 +184,11 @@ export async function searchTickers(
   signal?: AbortSignal,
 ): Promise<TickerSearchResult[]> {
   const params = new URLSearchParams({ q: query })
-  const res = await fetch(`${API_BASE}/api/search?${params.toString()}`, { signal })
-  if (!res.ok) {
-    throw new Error(await parseError(res))
-  }
-  const data = (await res.json()) as { results: TickerSearchResult[] }
+  const data = await apiRequestJson<{ results: TickerSearchResult[] }>(
+    `${API_BASE}/api/search?${params.toString()}`,
+    { signal },
+    DEFAULT_TIMEOUT_MS,
+  )
   return data.results
 }
 
@@ -85,7 +196,7 @@ export async function fetchCandles(
   symbol: string,
   interval: IntervalKey,
   signal?: AbortSignal,
-  timeoutMs = 65_000,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
   range?: RangeKey | null,
 ): Promise<CandlesResponse> {
   const params = new URLSearchParams({ symbol })
@@ -94,15 +205,11 @@ export async function fetchCandles(
   } else {
     params.set('interval', interval)
   }
-  const res = await fetchWithTimeout(
+  return apiRequestJson<CandlesResponse>(
     `${API_BASE}/api/candles?${params.toString()}`,
     { signal },
     timeoutMs,
   )
-  if (!res.ok) {
-    throw new Error(await parseError(res))
-  }
-  return (await res.json()) as CandlesResponse
 }
 
 export async function runWhatIf(
@@ -115,34 +222,51 @@ export async function runWhatIf(
   },
   signal?: AbortSignal,
 ): Promise<WhatIfResponse> {
-  const res = await fetch(`${API_BASE}/api/what-if`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal,
-  })
-  if (!res.ok) {
-    throw new Error(await parseError(res))
-  }
-  return (await res.json()) as WhatIfResponse
+  return apiRequestJson<WhatIfResponse>(
+    `${API_BASE}/api/what-if`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    DEFAULT_TIMEOUT_MS,
+  )
 }
 
 export async function fetchCatalyst(
-  symbol: string,
-  timestamp: number,
-  interval: IntervalKey,
+  params: {
+    symbol: string
+    date: string
+    timestamp?: number
+    interval: IntervalKey
+    changePct?: number
+    volumeRatio?: number
+    name?: string
+    assetType?: string
+  },
   signal?: AbortSignal,
 ): Promise<CatalystResponse> {
-  const params = new URLSearchParams({
-    symbol,
-    timestamp: String(timestamp),
-    interval,
+  const qs = new URLSearchParams({
+    symbol: params.symbol,
+    date: params.date,
+    interval: params.interval,
   })
-  const res = await fetch(`${API_BASE}/api/catalyst?${params.toString()}`, { signal })
-  if (!res.ok) {
-    throw new Error(await parseError(res))
+  if (params.timestamp !== undefined) qs.set('timestamp', String(params.timestamp))
+  if (params.changePct !== undefined && Number.isFinite(params.changePct)) {
+    qs.set('changePct', String(Number(params.changePct.toFixed(2))))
   }
-  return (await res.json()) as CatalystResponse
+  if (params.volumeRatio !== undefined && Number.isFinite(params.volumeRatio)) {
+    qs.set('volumeRatio', String(Number(params.volumeRatio.toFixed(2))))
+  }
+  if (params.name) qs.set('name', params.name)
+  if (params.assetType) qs.set('assetType', params.assetType)
+
+  return apiRequestJson<CatalystResponse>(
+    `${API_BASE}/api/catalyst?${qs.toString()}`,
+    { signal },
+    DEFAULT_TIMEOUT_MS,
+  )
 }
 
 export async function fetchDossier(
@@ -150,11 +274,11 @@ export async function fetchDossier(
   signal?: AbortSignal,
 ): Promise<DossierResponse> {
   const params = new URLSearchParams({ symbol })
-  const res = await fetch(`${API_BASE}/api/dossier?${params.toString()}`, { signal })
-  if (!res.ok) {
-    throw new Error(await parseError(res))
-  }
-  return (await res.json()) as DossierResponse
+  return apiRequestJson<DossierResponse>(
+    `${API_BASE}/api/dossier?${params.toString()}`,
+    { signal },
+    DEFAULT_TIMEOUT_MS,
+  )
 }
 
 export async function fetchBenchmark(
@@ -163,11 +287,78 @@ export async function fetchBenchmark(
   signal?: AbortSignal,
 ): Promise<BenchmarkResponse> {
   const params = new URLSearchParams({ symbol, interval })
-  const res = await fetch(`${API_BASE}/api/benchmark?${params.toString()}`, { signal })
-  if (!res.ok) {
-    throw new Error(await parseError(res))
+  return apiRequestJson<BenchmarkResponse>(
+    `${API_BASE}/api/benchmark?${params.toString()}`,
+    { signal },
+    DEFAULT_TIMEOUT_MS,
+  )
+}
+
+export async function fetchHomeFeed(
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<HomeFeedResponse> {
+  return apiRequestJson<HomeFeedResponse>(`${API_BASE}/api/home`, { signal }, timeoutMs)
+}
+
+export async function fetchFxRates(signal?: AbortSignal): Promise<FxRatesResponse> {
+  return apiRequestJson<FxRatesResponse>(`${API_BASE}/api/fx`, { signal }, DEFAULT_TIMEOUT_MS)
+}
+
+export async function fetchNewsFeed(
+  category: NewsCategory = 'all',
+  signal?: AbortSignal,
+): Promise<NewsFeedResponse> {
+  const params = new URLSearchParams({ category })
+  return apiRequestJson<NewsFeedResponse>(
+    `${API_BASE}/api/news?${params.toString()}`,
+    { signal },
+    DEFAULT_TIMEOUT_MS,
+  )
+}
+
+export async function fetchQuotes(
+  symbols: string[],
+  signal?: AbortSignal,
+): Promise<MarketCardItem[]> {
+  if (symbols.length === 0) return []
+  const data = await apiRequestJson<{ quotes: MarketCardItem[] }>(
+    `${API_BASE}/api/quotes`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbols: symbols.slice(0, 15) }),
+      signal,
+    },
+    DEFAULT_TIMEOUT_MS,
+  )
+  return data.quotes ?? []
+}
+
+export async function fetchLearnChallenge(
+  market: LearnChallengeMarket = 'all',
+  excludeSymbols: string[] = [],
+  signal?: AbortSignal,
+): Promise<LearnChallengeResponse> {
+  const qs = new URLSearchParams({ market })
+  if (excludeSymbols.length > 0) {
+    qs.set('exclude', excludeSymbols.slice(-6).join(','))
   }
-  return (await res.json()) as BenchmarkResponse
+  return apiRequestJson<LearnChallengeResponse>(
+    `${API_BASE}/api/learn/challenge?${qs.toString()}`,
+    { signal },
+    DEFAULT_TIMEOUT_MS,
+  )
+}
+
+export function formatCompactUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) {
+    return '—'
+  }
+  if (value >= 1_000_000_000) return `$${(value / 1_000_000_000).toFixed(2)}B`
+  if (value >= 1_000_000) return `$${(value / 1_000_000).toFixed(2)}M`
+  if (value >= 1_000) return `$${(value / 1_000).toFixed(0)}K`
+  return `$${value.toFixed(0)}`
 }
 
 export function formatPrice(value: number, currency = '$'): string {

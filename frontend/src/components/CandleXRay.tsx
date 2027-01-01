@@ -1,29 +1,35 @@
 import { useEffect, useState } from 'react'
 import {
   ArrowRight,
-  BarChart3,
-  CalendarClock,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
-  Layers,
-  Loader2,
-  MoveVertical,
   Newspaper,
   Sparkles,
+  Zap,
 } from 'lucide-react'
 import {
   fetchCatalyst,
   formatCandleTimestamp,
   formatPct,
-  formatPrice,
-  formatShortDate,
   formatVolume,
 } from '../api/client'
-import type { CandleData, CatalystResponse, IntervalKey } from '../types'
+import { useCurrency } from '../context/CurrencyContext'
+import { formatIsoDateShort, unixSecondsToIsoDate } from '../storage/practiceWallet'
+import { formatShortDate as formatLagShortDate } from '../utils/dateLabels'
+import type {
+  AssetType,
+  CandleData,
+  CatalystMatchLevel,
+  CatalystResponse,
+  IntervalKey,
+} from '../types'
 
 interface CandleXRayProps {
   symbol: string
+  displaySymbol?: string
+  displayName?: string
+  assetType?: AssetType | string
   candle: CandleData
   isLatestBar: boolean
   interval: IntervalKey
@@ -33,26 +39,360 @@ interface CandleXRayProps {
   onOpenSimulator: () => void
 }
 
-function CandleMiniDiagram({ candle }: { candle: CandleData }) {
+function friendlyPatternTitle(pattern: string, direction: CandleData['direction']): string {
+  if (pattern.includes('Marubozu')) {
+    return direction === 'bearish' ? 'Heavy Selling Wave' : 'Strong Buying Push'
+  }
+  if (pattern.includes('Hammer')) return 'Dip Bought Right Back'
+  if (pattern.includes('Shooting Star')) return 'Rally Pushed Back'
+  if (pattern.includes('Doji')) return 'Tug-of-War Tie'
+  if (pattern.includes('Spinning Top')) return 'Back-and-Forth Session'
+  if (pattern.includes('Heavy Sell-Off')) return 'Sharp Sell-Off'
+  if (pattern.includes('Standard')) {
+    return direction === 'bullish'
+      ? 'Steady Green Session'
+      : direction === 'bearish'
+        ? 'Steady Red Session'
+        : 'Quiet Flat Session'
+  }
+  return pattern
+}
+
+function deriveStoryBullets(candle: CandleData): {
+  label: string
+  text: string
+  dot: string
+}[] {
+  const { direction, bodyRatio, upperWickRatio, lowerWickRatio, volumeRatio } = candle
+
+  let controlText = 'Buyers and sellers were fairly evenly matched.'
+  if (bodyRatio <= 0.14) {
+    controlText = 'Price finished close to where it opened — neither side won.'
+  } else if (direction === 'bullish') {
+    controlText =
+      bodyRatio >= 0.65
+        ? 'Buyers stayed firmly in charge from open to close.'
+        : 'Buyers had the upper hand and pushed price higher.'
+  } else if (direction === 'bearish') {
+    controlText =
+      bodyRatio >= 0.65
+        ? 'Sellers dominated the session and closed near the low.'
+        : 'Sellers leaned on price and pulled it lower.'
+  }
+
+  let wickText = 'Very little back-and-forth outside the main move.'
+  if (lowerWickRatio >= 0.4 && upperWickRatio < 0.25) {
+    wickText = 'Price dipped sharply earlier, then buyers stepped in to lift it back up.'
+  } else if (upperWickRatio >= 0.4 && lowerWickRatio < 0.25) {
+    wickText = 'Price tried to climb higher, but sellers pushed it back down.'
+  } else if (upperWickRatio >= 0.25 && lowerWickRatio >= 0.25) {
+    wickText = 'Price swung both ways before settling in the middle.'
+  } else if (lowerWickRatio > upperWickRatio + 0.12) {
+    wickText = 'Buyers quietly stepped in on the dips.'
+  } else if (upperWickRatio > lowerWickRatio + 0.12) {
+    wickText = 'Some profit-taking showed up near the highs.'
+  }
+
+  let volText = `Normal crowd activity (${volumeRatio.toFixed(1)}× typical volume).`
+  if (volumeRatio >= 2.2) {
+    volText = `Very busy session (${volumeRatio.toFixed(1)}× usual volume) — strong crowd conviction.`
+  } else if (volumeRatio >= 1.4) {
+    volText = `Busier than usual (${volumeRatio.toFixed(1)}× average trading activity).`
+  } else if (volumeRatio < 0.75) {
+    volText = `Quiet trading (${volumeRatio.toFixed(1)}× usual volume) — thinner conviction.`
+  }
+
+  return [
+    {
+      label: 'Who led',
+      text: controlText,
+      dot:
+        direction === 'bullish'
+          ? 'bg-emerald-400'
+          : direction === 'bearish'
+            ? 'bg-rose-400'
+            : 'bg-slate-400',
+    },
+    {
+      label: 'Pushback',
+      text: wickText,
+      dot: 'bg-sky-400',
+    },
+    {
+      label: 'Crowd size',
+      text: volText,
+      dot: volumeRatio >= 2.0 ? 'bg-amber-400' : 'bg-indigo-400',
+    },
+  ]
+}
+
+function getConfidencePillStyle(level: CatalystMatchLevel): {
+  label: string
+  cls: string
+  showSparkle: boolean
+} {
+  switch (level) {
+    case 'event':
+      return {
+        label: 'Earnings / Event',
+        cls: 'bg-amber-400/15 border-amber-400/35 text-amber-200',
+        showSparkle: true,
+      }
+    case 'news':
+      return {
+        label: 'Date-Matched News',
+        cls: 'bg-sky-500/15 border-sky-400/35 text-sky-200',
+        showSparkle: false,
+      }
+    case 'market':
+      return {
+        label: 'Market-Wide Move',
+        cls: 'bg-violet-500/15 border-violet-400/35 text-violet-200',
+        showSparkle: false,
+      }
+    default:
+      return {
+        label: 'Normal Noise',
+        cls: 'bg-white/[0.06] border-white/[0.10] text-[#94A3B8]',
+        showSparkle: false,
+      }
+  }
+}
+
+function WhatHappenedCard({
+  symbol,
+  displaySymbol,
+  displayName,
+  assetType,
+  candle,
+  interval,
+}: {
+  symbol: string
+  displaySymbol: string
+  displayName?: string
+  assetType?: AssetType | string
+  candle: CandleData
+  interval: IntervalKey
+}) {
+  const [catalyst, setCatalyst] = useState<CatalystResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+
+  const candleIsoDate = unixSecondsToIsoDate(candle.time)
+  const fullDateLabel = formatIsoDateShort(candleIsoDate, true)
+  const shortDateLabel = formatLagShortDate(candleIsoDate)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setLoading(true)
+
+    fetchCatalyst(
+      {
+        symbol,
+        date: candleIsoDate,
+        timestamp: candle.time,
+        interval,
+        changePct: candle.pctChange,
+        volumeRatio: candle.volumeRatio,
+        name: displayName,
+        assetType,
+      },
+      controller.signal,
+    )
+      .then((res) => {
+        setCatalyst(res)
+        setLoading(false)
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return
+        setCatalyst(null)
+        setLoading(false)
+      })
+
+    return () => controller.abort()
+  }, [
+    symbol,
+    candleIsoDate,
+    candle.time,
+    candle.pctChange,
+    candle.volumeRatio,
+    interval,
+    displayName,
+    assetType,
+  ])
+
+  const pill = catalyst ? getConfidencePillStyle(catalyst.matchLevel) : null
+  const bench = catalyst?.benchmarkContext ?? null
+
+  return (
+    <div className="rounded-[16px] bg-white/[0.035] border border-white/[0.09] p-3.5 space-y-3">
+      {/* 1. Header Row: Clicked Date + Colored Confidence Pill */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Newspaper className="w-3.5 h-3.5 text-sky-400 shrink-0" strokeWidth={1.75} />
+          <span className="font-display text-xs font-bold text-white truncate">
+            {catalyst?.dateFormatted || fullDateLabel}
+          </span>
+        </div>
+
+        {loading ? (
+          <span className="h-5 w-28 rounded-full bg-white/[0.08] animate-pulse" />
+        ) : pill ? (
+          <span
+            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${pill.cls}`}
+          >
+            {pill.showSparkle && <Sparkles className="w-2.5 h-2.5" strokeWidth={2} />}
+            <span>{pill.label}</span>
+          </span>
+        ) : null}
+      </div>
+
+      {/* Loading Skeleton Shimmer (never blocks Candle Anatomy below) */}
+      {loading ? (
+        <div className="space-y-2.5 animate-pulse">
+          <div className="h-3.5 w-11/12 rounded-full bg-white/[0.07]" />
+          <div className="h-3.5 w-4/5 rounded-full bg-white/[0.05]" />
+          <div className="h-7 w-full rounded-xl bg-white/[0.04]" />
+          <div className="h-12 w-full rounded-xl bg-white/[0.03]" />
+        </div>
+      ) : catalyst ? (
+        <>
+          {/* 2. Corporate Event Banner (Earnings / Split / Dividend) */}
+          {catalyst.event && (
+            <div className="rounded-xl bg-amber-400/12 border border-amber-400/30 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" strokeWidth={2} />
+                <span className="font-semibold text-amber-200 truncate">
+                  {catalyst.event.label} · {catalyst.event.detail}
+                </span>
+              </div>
+              <span className="text-[10px] text-amber-200/80 shrink-0 tabular-nums">
+                {formatLagShortDate(catalyst.event.date)}
+              </span>
+            </div>
+          )}
+
+          {/* 3. Plain-English Verdict */}
+          <p className="text-xs text-[#E2E8F0] leading-relaxed">{catalyst.summary}</p>
+
+          {/* 4. Asset vs. Market Mini-Comparison Strip */}
+          {bench && (
+            <div className="rounded-xl bg-black/30 border border-white/[0.07] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-semibold text-white">{displaySymbol}</span>
+                <span
+                  className={`font-semibold ${
+                    bench.assetChangePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {formatPct(bench.assetChangePct, 1)}
+                </span>
+                <span className="text-[#64748B]">vs</span>
+                <span className="text-[#CBD5E1] font-medium">{bench.benchmarkName}</span>
+                <span
+                  className={`font-semibold ${
+                    bench.benchmarkChangePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {formatPct(bench.benchmarkChangePct, 1)}
+                </span>
+              </div>
+
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                  bench.driver === 'market'
+                    ? 'bg-violet-500/15 border-violet-400/30 text-violet-200'
+                    : bench.driver === 'specific'
+                      ? 'bg-sky-500/15 border-sky-400/30 text-sky-200'
+                      : 'bg-white/[0.05] border-white/[0.10] text-[#94A3B8]'
+                }`}
+              >
+                {bench.driverLabel}
+              </span>
+            </div>
+          )}
+
+          {/* 5. Date-Stamped Headlines List */}
+          <div className="pt-1 space-y-1.5">
+            <span className="text-[10px] uppercase tracking-wider text-[#64748B] font-semibold block">
+              Headlines around {shortDateLabel}
+            </span>
+
+            {catalyst.headlines.length > 0 ? (
+              <div className="space-y-1.5">
+                {catalyst.headlines.slice(0, 4).map((item, idx) => {
+                  const pubShort = item.publishedDate
+                    ? formatLagShortDate(item.publishedDate)
+                    : formatLagShortDate(unixSecondsToIsoDate(item.publishedAt))
+                  const sourceLabel = item.source || item.publisher || 'News'
+                  return (
+                    <a
+                      key={`${item.url}-${idx}`}
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-start justify-between gap-2.5 p-2.5 rounded-[12px] bg-white/[0.025] hover:bg-white/[0.06] border border-white/[0.06] hover:border-white/[0.14] transition-all group"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs text-[#E2E8F0] group-hover:text-white leading-snug line-clamp-2">
+                          {item.title}
+                        </p>
+                        <div className="flex items-center gap-1.5 mt-1.5">
+                          <span className="text-[10px] font-medium text-[#94A3B8] truncate">
+                            {sourceLabel}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-white/[0.06] text-[#CBD5E1] shrink-0 tabular-nums">
+                            {pubShort}
+                          </span>
+                        </div>
+                      </div>
+                      <ExternalLink
+                        className="w-3.5 h-3.5 text-[#64748B] group-hover:text-sky-400 shrink-0 mt-0.5 transition-colors"
+                        strokeWidth={1.75}
+                      />
+                    </a>
+                  )
+                })}
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#64748B] leading-relaxed">
+                No major news headlines matched {shortDateLabel} (±2 days).
+              </p>
+            )}
+          </div>
+        </>
+      ) : (
+        <p className="text-xs text-[#64748B]">
+          No major news headlines matched {shortDateLabel} (±2 days).
+        </p>
+      )}
+    </div>
+  )
+}
+
+function CandleVisualHero({ candle }: { candle: CandleData }) {
   const isBull = candle.direction === 'bullish'
   const isBear = candle.direction === 'bearish'
-  const strokeColor = isBull ? '#10B981' : isBear ? '#F43F5E' : '#9CA3AF'
-  const fillColor = isBull ? '#10B981' : isBear ? '#F43F5E' : '#9CA3AF'
+  const mainColor = isBull ? '#10B981' : isBear ? '#F43F5E' : '#94A3B8'
+  const glowColor = isBull
+    ? 'rgba(16, 185, 129, 0.35)'
+    : isBear
+      ? 'rgba(244, 63, 94, 0.35)'
+      : 'rgba(148, 163, 184, 0.25)'
 
-  const totalHeight = 112
+  const totalHeight = 96
   const topPad = 10
-  const upperPct = Math.round(candle.upperWickRatio * 100)
   const bodyPct = Math.round(candle.bodyRatio * 100)
+  const upperPct = Math.round(candle.upperWickRatio * 100)
   const lowerPct = Math.round(candle.lowerWickRatio * 100)
+  const volFillPct = Math.min(100, Math.round((candle.volumeRatio / 3) * 100))
 
   const rawUpper = candle.upperWickRatio * totalHeight
-  const rawBody = Math.max(4, candle.bodyRatio * totalHeight)
+  const rawBody = Math.max(6, candle.bodyRatio * totalHeight)
   const rawLower = candle.lowerWickRatio * totalHeight
-  const sum = rawUpper + rawBody + rawLower || 1
-  const scale = totalHeight / sum
+  const scale = totalHeight / (rawUpper + rawBody + rawLower || 1)
 
   const upperH = rawUpper * scale
-  const bodyH = Math.max(4, rawBody * scale)
+  const bodyH = Math.max(6, rawBody * scale)
   const lowerH = rawLower * scale
 
   const yHigh = topPad
@@ -60,273 +400,125 @@ function CandleMiniDiagram({ candle }: { candle: CandleData }) {
   const yBodyBottom = yBodyTop + bodyH
   const yLow = yBodyBottom + lowerH
 
-  const cardGlow = isBull
-    ? 'surface-glow-bull'
-    : isBear
-      ? 'surface-glow-bear'
-      : 'surface-inset'
-
   return (
-    <div className={`${cardGlow} rounded-xl p-3 flex items-center gap-4`}>
+    <div className="rounded-[18px] bg-white/[0.03] border border-white/[0.07] p-4 flex items-center gap-4">
       <svg
-        width="68"
-        height="132"
-        viewBox="0 0 68 132"
-        className="shrink-0"
-        aria-label="Selected candlestick anatomy diagram"
+        width="54"
+        height="116"
+        viewBox="0 0 54 116"
+        className="shrink-0 overflow-visible"
+        aria-label="Visual candle breakdown"
       >
+        <defs>
+          <filter id="candleGlowSoft" x="-40%" y="-40%" width="180%" height="180%">
+            <feDropShadow dx="0" dy="0" stdDeviation="4" floodColor={glowColor} />
+          </filter>
+        </defs>
         <line
-          x1="10"
+          x1="8"
           y1={yHigh}
-          x2="58"
+          x2="46"
           y2={yHigh}
-          stroke="rgba(96, 145, 224, 0.28)"
-          strokeDasharray="2 2"
+          stroke="rgba(255, 255, 255, 0.12)"
+          strokeDasharray="2 3"
         />
         <line
-          x1="10"
+          x1="8"
           y1={yLow}
-          x2="58"
+          x2="46"
           y2={yLow}
-          stroke="rgba(96, 145, 224, 0.28)"
-          strokeDasharray="2 2"
+          stroke="rgba(255, 255, 255, 0.12)"
+          strokeDasharray="2 3"
         />
         <line
-          x1="34"
+          x1="27"
           y1={yHigh}
-          x2="34"
+          x2="27"
           y2={yBodyTop}
-          stroke={strokeColor}
-          strokeWidth="2.4"
+          stroke={mainColor}
+          strokeWidth="2.2"
           strokeLinecap="round"
         />
         <line
-          x1="34"
+          x1="27"
           y1={yBodyBottom}
-          x2="34"
+          x2="27"
           y2={yLow}
-          stroke={strokeColor}
-          strokeWidth="2.4"
+          stroke={mainColor}
+          strokeWidth="2.2"
           strokeLinecap="round"
         />
         <rect
-          x="20"
+          x="16"
           y={yBodyTop}
-          width="28"
+          width="22"
           height={bodyH}
-          rx="3"
-          fill={fillColor}
-          fillOpacity={isBull || isBear ? 0.92 : 0.72}
-          stroke={strokeColor}
-          strokeWidth="1.2"
+          rx="4"
+          fill={mainColor}
+          filter="url(#candleGlowSoft)"
         />
       </svg>
 
-      <div className="flex-1 space-y-2.5 min-w-0">
+      {/* Smooth Rounded Pill Progress Bars */}
+      <div className="flex-1 space-y-3 min-w-0">
         <div>
-          <div className="flex justify-between text-[11px] mb-1">
-            <span className="text-[#8DA2C0]">Upper Wick</span>
-            <span className="font-num text-[#E6EEF9]">{upperPct}%</span>
-          </div>
-          <div className="h-1.5 rounded-full bg-[#091122] border border-blue-400/15 overflow-hidden">
-            <div
-              className="h-full rounded-full bg-sky-300/70 transition-all duration-300"
-              style={{ width: `${Math.max(2, upperPct)}%` }}
-            />
-          </div>
-        </div>
-
-        <div>
-          <div className="flex justify-between text-[11px] mb-1">
-            <span className="text-[#8DA2C0]">Real Body</span>
+          <div className="flex justify-between text-xs mb-1.5">
+            <span className="text-[#94A3B8]">
+              {isBull ? 'Buyer Control' : isBear ? 'Seller Control' : 'Balance'}
+            </span>
             <span
-              className={`font-num font-semibold ${
-                isBull ? 'text-[#10B981]' : isBear ? 'text-[#F43F5E]' : 'text-[#8DA2C0]'
+              className={`font-semibold tabular-nums ${
+                isBull ? 'text-emerald-400' : isBear ? 'text-rose-400' : 'text-slate-300'
               }`}
             >
               {bodyPct}%
             </span>
           </div>
-          <div className="h-1.5 rounded-full bg-[#091122] border border-blue-400/15 overflow-hidden">
+          <div className="h-2 rounded-full bg-white/[0.06] overflow-hidden">
             <div
               className={`h-full rounded-full transition-all duration-300 ${
-                isBull ? 'bg-[#10B981]' : isBear ? 'bg-[#F43F5E]' : 'bg-slate-400'
+                isBull ? 'bg-emerald-400' : isBear ? 'bg-rose-400' : 'bg-slate-400'
               }`}
-              style={{ width: `${Math.max(2, bodyPct)}%` }}
+              style={{ width: `${Math.max(6, bodyPct)}%` }}
             />
           </div>
         </div>
 
         <div>
-          <div className="flex justify-between text-[11px] mb-1">
-            <span className="text-[#8DA2C0]">Lower Wick</span>
-            <span className="font-num text-[#E6EEF9]">{lowerPct}%</span>
+          <div className="flex justify-between text-xs mb-1.5">
+            <span className="text-[#94A3B8]">Trading Activity</span>
+            <span
+              className={`font-semibold tabular-nums ${
+                candle.volumeRatio >= 2.0 ? 'text-amber-300' : 'text-white'
+              }`}
+            >
+              {candle.volumeRatio.toFixed(1)}× normal · {formatVolume(candle.volume)}
+            </span>
           </div>
-          <div className="h-1.5 rounded-full bg-[#091122] border border-blue-400/15 overflow-hidden">
+          <div className="h-2 rounded-full bg-white/[0.06] overflow-hidden">
             <div
-              className="h-full rounded-full bg-sky-300/70 transition-all duration-300"
-              style={{ width: `${Math.max(2, lowerPct)}%` }}
+              className={`h-full rounded-full transition-all duration-300 ${
+                candle.volumeRatio >= 2.0 ? 'bg-amber-400' : 'bg-sky-400'
+              }`}
+              style={{ width: `${Math.max(8, volFillPct)}%` }}
             />
           </div>
         </div>
-      </div>
-    </div>
-  )
-}
 
-function CatalystContextCard({
-  symbol,
-  candle,
-  interval,
-}: {
-  symbol: string
-  candle: CandleData
-  interval: IntervalKey
-}) {
-  const [catalyst, setCatalyst] = useState<CatalystResponse | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    const controller = new AbortController()
-    setCatalyst(null)
-    setLoading(true)
-    setError(null)
-
-    fetchCatalyst(symbol, candle.time, interval, controller.signal)
-      .then((res) => {
-        setCatalyst(res)
-        setLoading(false)
-      })
-      .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === 'AbortError') return
-        setError(err instanceof Error ? err.message : 'Catalyst lookup failed')
-        setLoading(false)
-      })
-
-    return () => controller.abort()
-  }, [symbol, candle.time, interval])
-
-  const tierTone =
-    catalyst?.tier === 'earnings' || candle.isAnomaly
-      ? 'surface-glow-amber'
-      : catalyst?.tier === 'news'
-        ? 'surface-inset border-sky-400/35'
-        : 'surface-inset'
-
-  const contextBadgeTone =
-    catalyst?.contextBadge === 'Broad Market Pullback'
-      ? 'bg-rose-500/12 text-rose-300 border-rose-400/30'
-      : catalyst?.contextBadge === 'Broad Market Rally'
-        ? 'bg-emerald-500/12 text-emerald-300 border-emerald-400/30'
-        : 'bg-amber-500/12 text-amber-300 border-amber-400/30'
-
-  return (
-    <div className={`rounded-xl p-3 space-y-2.5 ${tierTone}`}>
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <Newspaper className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#E6EEF9]">
-            Catalyst &amp; Market Context
-          </span>
+        <div className="flex items-center justify-between text-[11px] text-[#64748B] pt-0.5 tabular-nums">
+          <span>Top pushback {upperPct}%</span>
+          <span>Bottom bounce {lowerPct}%</span>
         </div>
-        {catalyst?.aiSynthesized && (
-          <span className="inline-flex items-center gap-1 text-[9px] font-num px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-400/30">
-            <Sparkles className="w-2.5 h-2.5" />
-            AI Summary
-          </span>
-        )}
       </div>
-
-      {loading ? (
-        <div className="flex items-center gap-2 py-2 text-xs text-[#8DA2C0]">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
-          <span>Checking earnings, benchmark &amp; verified headlines…</span>
-        </div>
-      ) : error ? (
-        <p className="text-xs text-[#8DA2C0]">{error}</p>
-      ) : catalyst ? (
-        <>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-[#132340] border border-blue-400/25 text-[#E6EEF9]">
-              {catalyst.label}
-            </span>
-            <span
-              className={`text-[10px] font-medium px-2 py-0.5 rounded-md border ${contextBadgeTone}`}
-            >
-              {catalyst.contextBadge}
-            </span>
-          </div>
-
-          {catalyst.benchmarkLabel && catalyst.benchmarkChangePct !== null && (
-            <div className="flex items-center justify-between text-[11px] bg-[#070E1D]/80 border border-blue-400/15 rounded-lg px-2.5 py-1.5">
-              <span className="text-[#8DA2C0]">
-                Benchmark ({catalyst.benchmarkLabel})
-              </span>
-              <span
-                className={`font-num font-semibold ${
-                  catalyst.benchmarkChangePct >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
-                }`}
-              >
-                {formatPct(catalyst.benchmarkChangePct)}
-              </span>
-            </div>
-          )}
-
-          {catalyst.earningsEvent && (
-            <div className="bg-amber-500/10 border border-amber-400/30 rounded-lg px-2.5 py-1.5 text-[11px] font-num flex flex-wrap items-center justify-between gap-1 text-amber-200">
-              <span>Earnings ({catalyst.earningsEvent.date})</span>
-              {catalyst.earningsEvent.epsActual !== null &&
-              catalyst.earningsEvent.epsEstimate !== null ? (
-                <span>
-                  EPS {catalyst.earningsEvent.epsActual} vs Est{' '}
-                  {catalyst.earningsEvent.epsEstimate}
-                  {catalyst.earningsEvent.surprisePct !== null &&
-                    ` (${formatPct(catalyst.earningsEvent.surprisePct, 1)})`}
-                </span>
-              ) : (
-                <span>Scheduled / Reported Window</span>
-              )}
-            </div>
-          )}
-
-          <p className="text-xs text-[#E6EEF9] leading-relaxed">{catalyst.summary}</p>
-
-          {catalyst.headlines.length > 0 && (
-            <div className="space-y-1.5 pt-1 border-t border-blue-400/15">
-              <p className="text-[10px] uppercase tracking-wider text-[#6F86AA]">
-                Verified Headlines (±2D Window)
-              </p>
-              {catalyst.headlines.map((item, idx) => (
-                <a
-                  key={`${item.url}-${idx}`}
-                  href={item.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="interactive-lift block rounded-lg bg-[#081020]/90 hover:bg-[#132340] border border-blue-400/15 hover:border-sky-400/35 px-2.5 py-2 group"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-[11px] text-[#E6EEF9] group-hover:text-white leading-snug line-clamp-2">
-                      {item.title}
-                    </span>
-                    <ExternalLink className="w-3 h-3 text-[#6F86AA] group-hover:text-sky-300 shrink-0 mt-0.5" />
-                  </div>
-                  <div className="flex items-center justify-between mt-1 text-[10px] text-[#6F86AA] font-num">
-                    <span className="truncate">{item.publisher}</span>
-                    <span>{formatShortDate(item.publishedAt, '1d')}</span>
-                  </div>
-                </a>
-              ))}
-            </div>
-          )}
-        </>
-      ) : null}
     </div>
   )
 }
 
 export function CandleXRay({
   symbol,
+  displaySymbol,
+  displayName,
+  assetType,
   candle,
   isLatestBar,
   interval,
@@ -335,8 +527,10 @@ export function CandleXRay({
   onSelectCandle,
   onOpenSimulator,
 }: CandleXRayProps) {
+  const { formatMoney } = useCurrency()
   const isBull = candle.direction === 'bullish'
   const isBear = candle.direction === 'bearish'
+  const storyBullets = deriveStoryBullets(candle)
 
   const jumpAnomaly = (dir: -1 | 1) => {
     if (anomalies.length === 0) return
@@ -349,197 +543,134 @@ export function CandleXRay({
     }
   }
 
-  const bulletMeta = [
-    { label: 'Body · Control', icon: Layers },
-    { label: 'Wicks · Pushback', icon: MoveVertical },
-    { label: 'Volume · Conviction', icon: BarChart3 },
-  ]
-
   return (
     <div className="space-y-4">
-      {/* Prominent SELECTED BAR Header Badge + Latest vs Historical Tag */}
-      <div className="surface-inset rounded-xl p-2.5 space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <CalendarClock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            <span className="font-num text-[11px] font-bold tracking-wide text-[#E6EEF9] truncate">
-              SELECTED BAR: {formatCandleTimestamp(candle.time, interval)}
-            </span>
-          </div>
+      {/* Timestamp Pill + Big Move Jumpers */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <span
-            className={`shrink-0 text-[10px] font-num font-semibold px-2 py-0.5 rounded-full border ${
-              isLatestBar
-                ? 'bg-emerald-500/12 text-[#10B981] border-emerald-400/30'
-                : 'bg-amber-500/12 text-amber-300 border-amber-400/30'
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              isLatestBar ? 'bg-emerald-400' : 'bg-sky-400'
             }`}
-          >
-            {isLatestBar ? 'Latest Bar' : 'Historical Bar'}
+          />
+          <span className="text-xs font-medium text-[#CBD5E1] truncate tabular-nums">
+            {formatCandleTimestamp(candle.time, interval)}
           </span>
+          {candle.isAnomaly && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-semibold shrink-0">
+              <Zap className="w-2.5 h-2.5" strokeWidth={2} />
+              Big Move
+            </span>
+          )}
         </div>
 
         {anomalies.length > 0 && (
-          <div className="flex items-center justify-between pt-1.5 border-t border-blue-400/15">
-            <span className="text-[10px] text-[#6F86AA]">
-              Jump between {anomalies.length} unusual bars:
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => jumpAnomaly(-1)}
-                title="Jump to previous anomaly bar"
-                className="interactive-lift px-2 py-0.5 rounded-md bg-[#11203B] border border-blue-400/20 hover:border-amber-400/45 text-[10px] text-[#8DA2C0] hover:text-amber-300 inline-flex items-center gap-0.5"
-              >
-                <ChevronLeft className="w-3 h-3" />
-                Prev Dip
-              </button>
-              <button
-                type="button"
-                onClick={() => jumpAnomaly(1)}
-                title="Jump to next anomaly bar"
-                className="interactive-lift px-2 py-0.5 rounded-md bg-[#11203B] border border-blue-400/20 hover:border-amber-400/45 text-[10px] text-[#8DA2C0] hover:text-amber-300 inline-flex items-center gap-0.5"
-              >
-                Next
-                <ChevronRight className="w-3 h-3" />
-              </button>
-            </div>
+          <div className="glass-inset inline-flex items-center p-0.5 rounded-full gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => jumpAnomaly(-1)}
+              title="Previous big move"
+              aria-label="Previous big move"
+              className="w-6 h-6 rounded-full flex items-center justify-center text-[#94A3B8] hover:text-white hover:bg-white/[0.08] transition-colors"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpAnomaly(1)}
+              title="Next big move"
+              aria-label="Next big move"
+              className="w-6 h-6 rounded-full flex items-center justify-center text-[#94A3B8] hover:text-white hover:bg-white/[0.08] transition-colors"
+            >
+              <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
           </div>
         )}
       </div>
 
-      {/* Pattern Badge + % Move */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border ${
-            isBull
-              ? 'bg-emerald-500/12 text-[#10B981] border-emerald-400/30'
-              : isBear
-                ? 'bg-rose-500/12 text-[#F43F5E] border-rose-400/30'
-                : 'bg-slate-500/12 text-slate-300 border-blue-400/25'
-          }`}
-        >
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              isBull ? 'bg-[#10B981]' : isBear ? 'bg-[#F43F5E]' : 'bg-slate-400'
+      {/* 1. TOP "WHAT HAPPENED" CATALYST CARD (News / Corporate Event / Market Wave) */}
+      <WhatHappenedCard
+        symbol={symbol}
+        displaySymbol={displaySymbol || symbol}
+        displayName={displayName}
+        assetType={assetType}
+        candle={candle}
+        interval={interval}
+      />
+
+      {/* 2. CANDLE ANATOMY & VOLUME CLEANLY UNDERNEATH */}
+      <div className="pt-1 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2
+            className={`font-display text-base font-bold tracking-[-0.02em] truncate ${
+              isBull ? 'text-emerald-300' : isBear ? 'text-rose-300' : 'text-white'
             }`}
-          />
-          {candle.pattern}
-        </span>
-
-        <span
-          className={`font-num text-sm font-bold ${
-            candle.pctChange >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
-          }`}
-        >
-          {formatPct(candle.pctChange)}
-        </span>
-      </div>
-
-      {/* Milestone 2 Live Catalyst & Market Context Card */}
-      <CatalystContextCard symbol={symbol} candle={candle} interval={interval} />
-
-      {/* O / H / L / C Grid */}
-      <div className="grid grid-cols-2 gap-2">
-        {[
-          { label: 'Bar Open', value: formatPrice(candle.open, currency) },
-          { label: 'Bar High', value: formatPrice(candle.high, currency) },
-          { label: 'Bar Low', value: formatPrice(candle.low, currency) },
-          { label: 'Bar Close', value: formatPrice(candle.close, currency) },
-        ].map((item) => (
-          <div
-            key={item.label}
-            className="surface-inset rounded-lg px-3 py-2 flex items-center justify-between"
           >
-            <span className="text-[11px] text-[#8DA2C0]">{item.label}</span>
-            <span className="font-num text-xs font-semibold text-[#E6EEF9]">
-              {item.value}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      {/* Volume Multiple & Z-Score Stats */}
-      <div className="grid grid-cols-2 gap-2">
-        <div className="surface-inset rounded-lg px-3 py-2">
-          <p className="text-[10px] uppercase tracking-wider text-[#6F86AA]">
-            Volume Multiple
-          </p>
-          <div className="flex items-baseline justify-between mt-0.5">
-            <span
-              className={`font-num text-sm font-bold ${
-                candle.volumeRatio >= 2.0 ? 'text-amber-400' : 'text-[#E6EEF9]'
-              }`}
-            >
-              {candle.volumeRatio.toFixed(2)}× avg
-            </span>
-            <span className="font-num text-[11px] text-[#8DA2C0]">
-              {formatVolume(candle.volume)}
-            </span>
-          </div>
+            {friendlyPatternTitle(candle.pattern, candle.direction)}
+          </h2>
+          <span
+            className={`px-2.5 py-0.5 rounded-full text-xs font-semibold tabular-nums shrink-0 ${
+              candle.pctChange >= 0
+                ? 'bg-emerald-500/15 text-emerald-300'
+                : 'bg-rose-500/15 text-rose-300'
+            }`}
+          >
+            {formatPct(candle.pctChange)}
+          </span>
         </div>
 
-        <div className="surface-inset rounded-lg px-3 py-2">
-          <p className="text-[10px] uppercase tracking-wider text-[#6F86AA]">
-            20-Bar Return Z-Score
-          </p>
-          <div className="flex items-baseline justify-between mt-0.5">
-            <span
-              className={`font-num text-sm font-bold ${
-                Math.abs(candle.zScore) >= 2.0 ? 'text-amber-400' : 'text-[#E6EEF9]'
-              }`}
-            >
-              {candle.zScore >= 0 ? '+' : ''}
-              {candle.zScore.toFixed(2)}σ
-            </span>
-            <span className="text-[10px] text-[#8DA2C0]">
-              {Math.abs(candle.zScore) >= 2.0 ? 'Outlier' : 'Normal'}
-            </span>
-          </div>
-        </div>
-      </div>
+        {/* Glowing Visual Candle + Pill Bars */}
+        <CandleVisualHero candle={candle} />
 
-      {/* Proportional Mini-Diagram */}
-      <div>
-        <p className="text-[10px] uppercase tracking-wider text-[#6F86AA] mb-1.5">
-          Candle Anatomy Proportion
-        </p>
-        <CandleMiniDiagram candle={candle} />
-      </div>
-
-      {/* 3 Plain-English Explanations */}
-      <div className="space-y-2">
-        <p className="text-[10px] uppercase tracking-wider text-[#6F86AA]">
-          Plain-English Breakdown
-        </p>
-        {candle.explanation.slice(0, 3).map((text, idx) => {
-          const meta = bulletMeta[idx] ?? bulletMeta[0]
-          const Icon = meta.icon
-          return (
+        {/* Clean 4-Tile Rounded Open / High / Low / Close Mini-Grid */}
+        <div className="grid grid-cols-2 gap-2 tabular-nums">
+          {[
+            { label: 'Open', val: formatMoney(candle.open, currency), cls: 'text-white' },
+            { label: 'High', val: formatMoney(candle.high, currency), cls: 'text-emerald-300' },
+            { label: 'Low', val: formatMoney(candle.low, currency), cls: 'text-rose-300' },
+            {
+              label: 'Close',
+              val: formatMoney(candle.close, currency),
+              cls: isBear ? 'text-rose-300' : 'text-emerald-300',
+            },
+          ].map((tile) => (
             <div
-              key={idx}
-              className="surface-inset rounded-xl p-3 flex items-start gap-2.5"
+              key={tile.label}
+              className="rounded-[14px] bg-white/[0.03] border border-white/[0.06] px-3 py-2.5"
             >
-              <div className="w-6 h-6 rounded-md bg-[#132340] border border-blue-400/20 flex items-center justify-center shrink-0 mt-0.5">
-                <Icon className="w-3.5 h-3.5 text-sky-300" />
-              </div>
-              <div className="min-w-0">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8DA2C0] mb-0.5">
-                  {meta.label}
-                </p>
-                <p className="text-xs text-[#E6EEF9] leading-relaxed">{text}</p>
-              </div>
+              <span className="text-[11px] text-[#64748B] block">{tile.label}</span>
+              <span className={`text-sm font-semibold block truncate mt-0.5 ${tile.cls}`}>
+                {tile.val}
+              </span>
             </div>
-          )
-        })}
+          ))}
+        </div>
+
+        {/* Plain-English Story Bullets */}
+        <div className="space-y-2">
+          {storyBullets.map((item) => (
+            <div
+              key={item.label}
+              className="flex items-start gap-2.5 text-xs leading-relaxed text-[#CBD5E1]"
+            >
+              <span className={`w-1.5 h-1.5 rounded-full shrink-0 mt-1.5 ${item.dot}`} />
+              <p>
+                <strong className="text-white font-semibold">{item.label}:</strong>{' '}
+                {item.text}
+              </p>
+            </div>
+          ))}
+        </div>
       </div>
 
-      {/* Shortcut to What-If Simulator */}
+      {/* 1-Click What-If CTA */}
       <button
         type="button"
         onClick={onOpenSimulator}
-        className="surface-pill-active interactive-lift w-full py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-2"
+        className="w-full h-10 px-4 rounded-full bg-white text-[#070B14] hover:bg-slate-100 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
       >
-        <span>Simulate buying on this candle</span>
-        <ArrowRight className="w-3.5 h-3.5" />
+        <span>See What-If from This Day</span>
+        <ArrowRight className="w-3.5 h-3.5" strokeWidth={2} />
       </button>
     </div>
   )

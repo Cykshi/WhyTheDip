@@ -1,18 +1,35 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-display: "Bricolage Grotesque", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  --color-navy-canvas: #070D1A;
-  --color-navy-inset: #091122;
-  --color-navy-panel: #0E182D;
-  --color-navy-elevated: #142340;
-  --color-text-primary: #E6EEF9;
-  --color-text-secondary: #8DA2C0;
-  --color-bull: #10B981;
-  --color-bear: #F43F5E;
-  --color-amber-accent: #F59E0B;
+  --color-void: #070B14;
+  --color-surface: #0D1322;
+  --color-elevated: #141D32;
+  --color-ink-primary: #F8FAFC;
+  --color-ink-secondary: #94A3B8;
+  --color-ink-muted: #64748B;
+  --color-signal: #38BDF8;
+  --color-market-up: #10B981;
+  --color-market-down: #F43F5E;
+  --color-market-warn: #F59E0B;
+}
+
+:root {
+  --bg-void: #070B14;
+  --bg-surface: #0D1322;
+  --bg-elevated: #141D32;
+  --border-seam: rgba(255, 255, 255, 0.08);
+  --border-bright: rgba(255, 255, 255, 0.18);
+  --ink-primary: #F8FAFC;
+  --ink-secondary: #94A3B8;
+  --ink-muted: #64748B;
+  --accent-signal: #38BDF8;
+  --market-up: #10B981;
+  --market-down: #F43F5E;
+  --market-warn: #F59E0B;
 }
 
 @layer base {
@@ -20,113 +37,236 @@
   body,
   #root {
     min-height: 100%;
-    background-color: #070D1A;
-    color: #E6EEF9;
+    background-color: #070B14;
+    color: #F8FAFC;
     font-family: var(--font-sans);
+    overflow-x: clip;
   }
 
-  body {
-    background-image:
-      radial-gradient(ellipse 60% 45% at 20% 0%, rgba(37, 99, 235, 0.14), transparent 70%),
-      radial-gradient(ellipse 50% 40% at 85% 10%, rgba(14, 165, 233, 0.08), transparent 65%);
-    background-attachment: fixed;
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  [role="button"]:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.28);
+    outline-offset: 2px;
   }
 }
 
-.font-num {
-  font-family: var(--font-mono);
+.font-display {
+  font-family: var(--font-display);
   font-variant-numeric: tabular-nums;
 }
 
-/* 3-Tier Midnight-Navy Elevation System */
+.font-num {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ============================================================================
+ * UNIFIED CONSUMER FINTECH GLASS SYSTEM (Home · Chart · Learn)
+ * ============================================================================ */
 @layer components {
-  /* Tier 1: Recessed Wells — search bar, tab tracks, stat chips, mini-diagrams */
-  .surface-inset {
-    background-color: #091122;
-    border: 1px solid rgba(56, 102, 168, 0.22);
-    box-shadow: inset 0 2px 6px rgba(2, 6, 23, 0.65);
-  }
-
-  /* Tier 2: Elevated Glass Panels — header, chart frame, inspector, dossier cards */
-  .surface-panel {
-    background: linear-gradient(
-      180deg,
-      rgba(19, 32, 56, 0.92) 0%,
-      rgba(12, 21, 38, 0.95) 100%
-    );
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(96, 145, 224, 0.18);
+  .glass-card {
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     box-shadow:
-      inset 0 1px 0 rgba(186, 214, 255, 0.12),
-      0 14px 34px -10px rgba(2, 6, 23, 0.72);
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 20px 50px -20px rgba(0, 0, 0, 0.65);
+    transition:
+      background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  /* Tier 3: Raised Interactive Controls — active tabs, active pills, primary actions */
-  .surface-pill-active {
-    background: linear-gradient(180deg, #1E3A6E 0%, #15294F 100%);
-    border: 1px solid rgba(96, 165, 250, 0.45);
-    color: #F0F6FF;
-    box-shadow:
-      inset 0 1px 0 rgba(191, 219, 254, 0.25),
-      0 4px 12px rgba(15, 23, 42, 0.55);
+  .glass-inset {
+    background: rgba(0, 0, 0, 0.30);
+    border: 1px solid rgba(255, 255, 255, 0.07);
   }
 
-  /* Subtle semantic glow cards */
-  .surface-glow-bull {
-    background:
-      radial-gradient(ellipse 80% 70% at 15% 0%, rgba(16, 185, 129, 0.16), transparent 72%),
-      #0A1527;
-    border: 1px solid rgba(16, 185, 129, 0.32);
-    box-shadow:
-      inset 0 1px 0 rgba(167, 243, 208, 0.14),
-      0 10px 24px -12px rgba(16, 185, 129, 0.28);
+  .glass-row {
+    background: rgba(255, 255, 255, 0.028);
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    transition:
+      background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .surface-glow-bear {
-    background:
-      radial-gradient(ellipse 80% 70% at 15% 0%, rgba(244, 63, 94, 0.16), transparent 72%),
-      #0C1325;
-    border: 1px solid rgba(244, 63, 94, 0.32);
-    box-shadow:
-      inset 0 1px 0 rgba(254, 205, 211, 0.12),
-      0 10px 24px -12px rgba(244, 63, 94, 0.28);
+  .glass-row:hover {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.16);
   }
 
-  .surface-glow-amber {
-    background:
-      radial-gradient(ellipse 80% 70% at 15% 0%, rgba(245, 158, 11, 0.15), transparent 72%),
-      #0C1528;
-    border: 1px solid rgba(245, 158, 11, 0.34);
-    box-shadow:
-      inset 0 1px 0 rgba(253, 230, 138, 0.14),
-      0 10px 24px -12px rgba(245, 158, 11, 0.24);
+  .glass-pill-active {
+    background: #FFFFFF;
+    color: #070B14;
+    font-weight: 600;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
   }
 
-  .interactive-lift {
-    transition: all 150ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .interactive-lift:hover:not(:disabled) {
-    transform: translateY(-1px);
+  .glass-pill-soft {
+    background: rgba(255, 255, 255, 0.11);
+    color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 0.18);
   }
 }
 
-/* Refined midnight-navy scrollbars */
+@keyframes endpointPulse {
+  0%, 100% {
+    opacity: 0.95;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.pulse-dot {
+  animation: endpointPulse 2.2s ease-in-out infinite;
+}
+
+@keyframes draw-future-line {
+  from {
+    stroke-dashoffset: 480;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-draw-future {
+  stroke-dasharray: 480;
+  stroke-dashoffset: 480;
+  animation: draw-future-line 850ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes fade-in-soft {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-soft {
+  animation: fade-in-soft 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes candle-pop {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-candle-pop {
+  opacity: 0;
+  animation: candle-pop 380ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes modal-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-modal-backdrop {
+  animation: modal-backdrop-in 160ms ease-out forwards;
+}
+
+@keyframes modal-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-modal-card {
+  animation: modal-card-in 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes toast-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-toast-in {
+  animation: toast-slide-in 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot,
+  .animate-draw-future,
+  .animate-fade-soft,
+  .animate-candle-pop,
+  .animate-modal-backdrop,
+  .animate-modal-card,
+  .animate-toast-in {
+    animation: none !important;
+    stroke-dasharray: none !important;
+    stroke-dashoffset: 0 !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}
+
+/* Custom dark translucent scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #070D1A;
+  background: transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(96, 145, 224, 0.25);
+  background: rgba(255, 255, 255, 0.12);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(96, 165, 250, 0.45);
+  background: rgba(255, 255, 255, 0.22);
 }

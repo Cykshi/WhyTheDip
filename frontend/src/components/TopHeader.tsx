@@ -1,29 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Activity,
-  CandlestickChart,
-  Database,
-  GitCompareArrows,
+  ArrowLeft,
+  BookOpen,
+  ChevronDown,
   Loader2,
-  PlayCircle,
   RefreshCw,
   Search,
-  Sparkles,
-  TrendingDown,
-  TrendingUp,
+  User,
+  X,
 } from 'lucide-react'
-import { formatPct, formatPrice, searchTickers } from '../api/client'
-import type {
-  AssetType,
-  CandleData,
-  CandlesResponse,
-  ChartMode,
-  IntervalKey,
-  RangeKey,
-  TickerSearchResult,
-} from '../types'
-
-const QUICK_PICKS = ['NVDA', 'AAPL', 'RELIANCE.NS', 'TCS.NS', 'BTCUSDT'] as const
+import { searchTickers } from '../api/client'
+import {
+  CURRENCY_LIST,
+  formatValueInCurrency,
+  getCurrencyMeta,
+  useCurrency,
+} from '../context/CurrencyContext'
+import { useProfile } from '../context/ProfileContext'
+import type { AssetType, TickerSearchResult, ViewMode } from '../types'
 
 const LOCAL_PRESET_RESULTS: TickerSearchResult[] = [
   { symbol: 'NVDA', displaySymbol: 'NVDA', name: 'NVIDIA Corp.', currency: '$', assetType: 'US' },
@@ -33,107 +27,216 @@ const LOCAL_PRESET_RESULTS: TickerSearchResult[] = [
   { symbol: 'RELIANCE.NS', displaySymbol: 'RELIANCE.NS', name: 'Reliance Industries', currency: '₹', assetType: 'IN' },
   { symbol: 'TCS.NS', displaySymbol: 'TCS.NS', name: 'Tata Consultancy Services', currency: '₹', assetType: 'IN' },
   { symbol: 'INFY.NS', displaySymbol: 'INFY.NS', name: 'Infosys Ltd.', currency: '₹', assetType: 'IN' },
-  { symbol: 'BTCUSDT', displaySymbol: 'BTC/USDT', name: 'Bitcoin / Tether (24/7)', currency: '$', assetType: 'CRYPTO' },
-  { symbol: 'ETHUSDT', displaySymbol: 'ETH/USDT', name: 'Ethereum / Tether (24/7)', currency: '$', assetType: 'CRYPTO' },
-  { symbol: 'SOLUSDT', displaySymbol: 'SOL/USDT', name: 'Solana / Tether (24/7)', currency: '$', assetType: 'CRYPTO' },
+  { symbol: 'BTCUSDT', displaySymbol: 'BTC/USDT', name: 'Bitcoin (24/7)', currency: '$', assetType: 'CRYPTO' },
+  { symbol: 'ETHUSDT', displaySymbol: 'ETH/USDT', name: 'Ethereum (24/7)', currency: '$', assetType: 'CRYPTO' },
+  { symbol: 'SOLUSDT', displaySymbol: 'SOL/USDT', name: 'Solana (24/7)', currency: '$', assetType: 'CRYPTO' },
 ]
-
-const TIMEFRAMES: { key: IntervalKey; label: string }[] = [
-  { key: '1m', label: '1m' },
-  { key: '5m', label: '5m' },
-  { key: '15m', label: '15m' },
-  { key: '30m', label: '30m' },
-  { key: '1h', label: '1h' },
-  { key: '4h', label: '4h' },
-  { key: '1d', label: '1D' },
-  { key: '1w', label: '1W' },
-]
-
-const LINE_RANGES: RangeKey[] = ['1H', '4H', '1D', '1W', '1M', '1Y', 'ALL']
 
 interface TopHeaderProps {
-  symbol: string
-  displayLabel: string
-  chartMode: ChartMode
-  interval: IntervalKey
-  selectedRange: RangeKey
-  series: CandlesResponse | null
+  viewMode: ViewMode
+  activeDisplaySymbol: string
   loading: boolean
-  error: string | null
-  showAnomalies: boolean
-  showBenchmark: boolean
-  benchmarkLoading: boolean
-  isReplayOpen: boolean
-  replayEdgeBar: CandleData | null
-  canStartReplay: boolean
   focusSearchNonce: number
+  onGoHome: () => void
+  onOpenLearn: () => void
+  onOpenWallet?: () => void
   onSelectSymbol: (symbol: string, readableLabel?: string) => void
-  onChangeChartMode: (mode: ChartMode) => void
-  onSelectInterval: (interval: IntervalKey) => void
-  onSelectRange: (range: RangeKey) => void
-  onToggleAnomalies: () => void
-  onToggleBenchmark: () => void
-  onToggleReplay: () => void
   onRefresh: () => void
 }
 
-function assetBadgeStyle(assetType: AssetType | string): string {
-  if (assetType === 'IN') {
-    return 'bg-sky-500/10 text-sky-300 border-sky-500/25'
-  }
-  if (assetType === 'CRYPTO') {
-    return 'bg-amber-500/10 text-amber-300 border-amber-500/25'
-  }
-  if (assetType === 'DEX') {
-    return 'bg-violet-500/12 text-violet-300 border-violet-500/30'
-  }
-  return 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+function assetBadgeLabel(assetType: AssetType | string): string {
+  if (assetType === 'IN') return 'India · 30d'
+  if (assetType === 'CRYPTO') return 'Crypto'
+  if (assetType === 'DEX') return 'Trending'
+  return 'US Stock'
 }
 
-function assetBadgeLabel(assetType: AssetType | string): string {
-  if (assetType === 'IN') return 'IN • 30D LAG'
-  return assetType
+function assetTagTone(assetType: AssetType | string): string {
+  if (assetType === 'IN') return 'text-amber-300 bg-amber-500/10 border-amber-400/20'
+  if (assetType === 'CRYPTO') return 'text-sky-300 bg-sky-500/10 border-sky-400/20'
+  if (assetType === 'DEX') return 'text-violet-300 bg-violet-500/10 border-violet-400/20'
+  return 'text-[#94A3B8] bg-white/[0.04] border-white/[0.08]'
+}
+
+function BrandMark({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <line x1="7" y1="3" x2="7" y2="21" stroke="#FB7185" strokeWidth="2" strokeLinecap="round" />
+      <rect x="4.5" y="6.5" width="5" height="9" rx="1.5" fill="#FB7185" />
+      <line x1="17" y1="4" x2="17" y2="20" stroke="#34D399" strokeWidth="2" strokeLinecap="round" />
+      <rect x="14.5" y="8" width="5" height="8" rx="1.5" fill="#34D399" />
+    </svg>
+  )
+}
+
+function CurrencySelector() {
+  const { mode, setMode, rates, fxUpdatedAt, fxIsFallback } = useCurrency()
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const handleOutside = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', handleOutside)
+    window.addEventListener('keydown', handleKey)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('keydown', handleKey)
+    }
+  }, [open])
+
+  const activeMeta = mode === 'AUTO' ? null : getCurrencyMeta(mode)
+  const previewCode = mode === 'AUTO' || mode === 'USD' ? 'INR' : mode
+  const previewRate = rates[previewCode]
+
+  return (
+    <div ref={ref} className="relative shrink-0">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title="Display Currency (instant conversion)"
+        className={`h-8 px-3 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition-all tabular-nums ${
+          open || mode !== 'AUTO'
+            ? 'bg-white/[0.10] border-white/[0.20] text-white'
+            : 'bg-white/[0.04] border-white/[0.08] hover:bg-white/[0.08] hover:border-white/[0.16] text-[#CBD5E1] hover:text-white'
+        }`}
+      >
+        <span>{activeMeta ? `${activeMeta.code} ${activeMeta.symbol}` : 'AUTO'}</span>
+        <ChevronDown
+          className={`w-3.5 h-3.5 text-[#94A3B8] transition-transform ${
+            open ? 'rotate-180' : ''
+          }`}
+          strokeWidth={1.75}
+        />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label="Select display currency"
+          className="absolute right-0 mt-2 w-64 rounded-[20px] bg-[#0D1322]/95 backdrop-blur-xl border border-white/[0.12] shadow-2xl z-50 overflow-hidden p-2 space-y-1.5"
+        >
+          <button
+            type="button"
+            role="option"
+            aria-selected={mode === 'AUTO'}
+            onClick={() => {
+              setMode('AUTO')
+              setOpen(false)
+            }}
+            className={`w-full px-3 py-2 rounded-xl flex items-center justify-between text-left transition-colors ${
+              mode === 'AUTO'
+                ? 'bg-white text-[#070B14] font-semibold'
+                : 'text-[#CBD5E1] hover:bg-white/[0.06]'
+            }`}
+          >
+            <span className="text-xs">Auto (Native)</span>
+            <span className="text-[11px] opacity-70">$ / ₹</span>
+          </button>
+
+          <div className="grid grid-cols-2 gap-1">
+            {CURRENCY_LIST.map((cur) => {
+              const selected = mode === cur.code
+              return (
+                <button
+                  key={cur.code}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => {
+                    setMode(cur.code)
+                    setOpen(false)
+                  }}
+                  className={`px-3 py-1.5 rounded-xl flex items-center justify-between text-left transition-colors tabular-nums ${
+                    selected
+                      ? 'bg-white text-[#070B14] font-semibold'
+                      : 'text-[#CBD5E1] hover:bg-white/[0.06] hover:text-white'
+                  }`}
+                >
+                  <span className="text-xs">{cur.code}</span>
+                  <span className="text-[11px] opacity-70">{cur.symbol}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="px-2 pt-1.5 border-t border-white/[0.08] flex items-center justify-between text-[10px] text-[#64748B] tabular-nums">
+            <span>
+              1 USD ={' '}
+              {previewRate ? formatValueInCurrency(previewRate, previewCode) : '—'}
+            </span>
+            <span>{fxIsFallback ? 'Ref' : fxUpdatedAt ?? 'Daily ref'}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function TopHeader({
-  symbol,
-  displayLabel,
-  chartMode,
-  interval,
-  selectedRange,
-  series,
+  viewMode,
+  activeDisplaySymbol,
   loading,
-  error,
-  showAnomalies,
-  showBenchmark,
-  benchmarkLoading,
-  isReplayOpen,
-  replayEdgeBar,
-  canStartReplay,
   focusSearchNonce,
+  onGoHome,
+  onOpenLearn,
+  onOpenWallet,
   onSelectSymbol,
-  onChangeChartMode,
-  onSelectInterval,
-  onSelectRange,
-  onToggleAnomalies,
-  onToggleBenchmark,
-  onToggleReplay,
   onRefresh,
 }: TopHeaderProps) {
+  const { user, syncStatus, openModal } = useProfile()
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
   const [searching, setSearching] = useState(false)
   const [results, setResults] = useState<TickerSearchResult[]>([])
   const [highlightIndex, setHighlightIndex] = useState(0)
+
   const containerRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
-  // Programmatic focus when user clicks error-state hint button
+  // Global "/" and Ctrl+K / Cmd+K keyboard shortcuts to focus search
   useEffect(() => {
-    if (focusSearchNonce > 0) {
+    const handleGlobalKey = (e: KeyboardEvent) => {
+      const isCmdK = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k'
+      const isSlash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey
+      if (!isCmdK && !isSlash) return
+
+      const target = e.target as HTMLElement | null
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+
+      if (isSlash && inEditable) return
+
+      e.preventDefault()
       setOpen(true)
       inputRef.current?.focus()
       inputRef.current?.select()
+    }
+    window.addEventListener('keydown', handleGlobalKey)
+    return () => window.removeEventListener('keydown', handleGlobalKey)
+  }, [])
+
+  useEffect(() => {
+    if (focusSearchNonce > 0) {
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+      window.setTimeout(() => {
+        setOpen(true)
+        inputRef.current?.focus()
+        inputRef.current?.select()
+      }, 140)
     }
   }, [focusSearchNonce])
 
@@ -148,7 +251,7 @@ export function TopHeader({
     return () => document.removeEventListener('mousedown', handleClick)
   }, [])
 
-  // Live debounced (450ms) universal search — only calls /api/search when query.trim().length >= 2
+  // Debounced (450ms) universal search
   useEffect(() => {
     if (!open) return
     const trimmed = query.trim()
@@ -196,7 +299,7 @@ export function TopHeader({
       : cleaned.toUpperCase()
     const readable = item
       ? item.assetType === 'DEX'
-        ? `${item.displaySymbol || item.symbol}${item.network ? ` • ${item.network}` : ''}`
+        ? `${item.displaySymbol || item.symbol}${item.network ? ` · ${item.network}` : ''}`
         : item.displaySymbol || item.symbol
       : undefined
     onSelectSymbol(normalized, readable)
@@ -205,81 +308,53 @@ export function TopHeader({
     inputRef.current?.blur()
   }
 
-  const isIndian =
-    series?.assetType === 'IN' ||
-    symbol.toUpperCase().endsWith('.NS') ||
-    symbol.toUpperCase().endsWith('.BO')
-
-  const displayedPrice = replayEdgeBar ? replayEdgeBar.close : (series?.latestPrice ?? 0)
-  const displayedChangePct = replayEdgeBar
-    ? replayEdgeBar.pctChange
-    : chartMode === 'line'
-      ? (series?.rangeChangePct ?? series?.changePct ?? 0)
-      : (series?.changePct ?? 0)
-  const isPositive = displayedChangePct >= 0
-  const activeDisplaySymbol = series?.displaySymbol ?? displayLabel
-
-  const benchmarkShortLabel = (() => {
-    const assetType = series?.assetType
-    const upper = symbol.toUpperCase()
-    if (assetType === 'IN' || upper.endsWith('.NS') || upper.endsWith('.BO')) {
-      return 'Nifty 50'
-    }
-    if (
-      assetType === 'CRYPTO' ||
-      assetType === 'DEX' ||
-      upper.startsWith('DEX:') ||
-      upper.endsWith('USDT') ||
-      upper.endsWith('-USD')
-    ) {
-      return 'BTC'
-    }
-    return 'S&P 500'
-  })()
-
   return (
-    <header className="surface-panel border-x-0 border-t-0 rounded-none sticky top-0 z-30">
-      {/* Row 1: Brand + Universal Search Combobox + Live Quote + Disclaimer Pill */}
-      <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 flex-wrap">
-          {/* Brand Logo */}
-          <div className="flex items-center gap-2.5 pr-3 border-r border-blue-400/20">
-            <div className="surface-inset w-8 h-8 rounded-xl flex items-center justify-center">
-              <svg
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                aria-hidden="true"
-              >
-                <line x1="7" y1="3" x2="7" y2="21" stroke="#F43F5E" strokeWidth="1.8" strokeLinecap="round" />
-                <rect x="4.5" y="6.5" width="5" height="9" rx="1" fill="#F43F5E" />
-                <line x1="17" y1="4" x2="17" y2="20" stroke="#10B981" strokeWidth="1.8" strokeLinecap="round" />
-                <rect x="14.5" y="8" width="5" height="8" rx="1" fill="#10B981" />
-              </svg>
-            </div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[15px] font-semibold tracking-tight text-[#E6EEF9]">
-                  WhyTheDip
-                </span>
-                <span className="surface-inset text-[10px] font-num uppercase tracking-wider px-1.5 py-0.5 rounded-md text-sky-300">
-                  v3.0
-                </span>
-              </div>
-              <p className="text-[10px] text-[#8DA2C0] leading-none mt-0.5">
-                Zero-Money Candle &amp; Catalyst Lab
-              </p>
-            </div>
-          </div>
+    <header className="sticky top-0 z-50 bg-[#070B14]/85 backdrop-blur-xl border-b border-white/[0.07]">
+      <div className="max-w-[1480px] mx-auto px-4 sm:px-6 h-[52px] py-1.5 flex items-center justify-between gap-3">
+        {/* Left: Back Arrow (Chart/Learn) + Brand + Search Pill */}
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          {viewMode !== 'home' && (
+            <button
+              type="button"
+              onClick={onGoHome}
+              title="Back to Home"
+              aria-label="Back to Home"
+              className="w-8 h-8 rounded-full bg-white/[0.04] border border-white/[0.08] hover:bg-white/[0.09] hover:border-white/[0.16] text-[#CBD5E1] hover:text-white flex items-center justify-center transition-all shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+          )}
 
-          {/* Universal Live Search Combobox */}
-          <div ref={containerRef} className="relative w-72 sm:w-80">
-            <div className="surface-inset flex items-center focus-within:border-sky-400/60 focus-within:ring-1 focus-within:ring-sky-400/25 rounded-xl px-3 h-9 transition-all duration-150">
+          <button
+            type="button"
+            onClick={() => {
+              onGoHome()
+              window.scrollTo({ top: 0, behavior: 'smooth' })
+            }}
+            title="WhyTheDip Home"
+            className="flex items-center gap-2 pr-1 shrink-0 group"
+          >
+            <div className="w-8 h-8 rounded-xl bg-white/[0.05] border border-white/[0.09] group-hover:border-white/[0.18] flex items-center justify-center transition-colors">
+              <BrandMark size={15} />
+            </div>
+            <span className="font-display text-[16px] font-bold tracking-[-0.03em] text-white">
+              WhyTheDip
+            </span>
+          </button>
+
+          {/* Rounded Search Pill */}
+          <div ref={containerRef} className="relative flex-1 max-w-[300px] min-w-[140px]">
+            <div className="flex items-center bg-black/30 border border-white/[0.08] focus-within:border-white/[0.22] focus-within:bg-white/[0.05] rounded-full px-3 h-8 transition-all">
               {searching && open ? (
-                <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0 mr-2" />
+                <Loader2
+                  className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0 mr-2"
+                  strokeWidth={1.75}
+                />
               ) : (
-                <Search className="w-3.5 h-3.5 text-[#8DA2C0] shrink-0 mr-2" />
+                <Search
+                  className="w-3.5 h-3.5 text-[#64748B] shrink-0 mr-2"
+                  strokeWidth={1.75}
+                />
               )}
               <input
                 ref={inputRef}
@@ -309,347 +384,166 @@ export function TopHeader({
                       commitSymbol(query)
                     }
                   } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setQuery('')
                     setOpen(false)
                     inputRef.current?.blur()
                   }
                 }}
-                placeholder={`Search stocks, crypto, DEX (${activeDisplaySymbol})…`}
-                aria-label="Search stocks, Indian equities, crypto, or DEX pools"
-                className="bg-transparent text-xs text-[#E6EEF9] placeholder:text-[#6F86AA] focus:outline-none w-full font-num"
+                placeholder={
+                  viewMode === 'terminal'
+                    ? `Search (${activeDisplaySymbol})…`
+                    : 'Search stocks, crypto, India…'
+                }
+                aria-label="Search stocks, Indian equities, crypto, or trending tokens"
+                className="bg-transparent text-xs text-white placeholder:text-[#64748B] focus:outline-none w-full"
               />
-              {query && (
+              {query ? (
                 <button
                   type="button"
                   onClick={() => setQuery('')}
-                  className="text-[10px] text-[#8DA2C0] hover:text-[#E6EEF9] px-1"
+                  aria-label="Clear search"
+                  className="text-[#64748B] hover:text-white pl-1.5"
                 >
-                  ESC
+                  <X className="w-3.5 h-3.5" strokeWidth={1.75} />
                 </button>
+              ) : (
+                <kbd className="hidden sm:inline-block text-[10px] text-[#64748B] border border-white/[0.08] rounded-md px-1.5 py-0.5 leading-none">
+                  /
+                </kbd>
               )}
             </div>
 
             {open && (
-              <div className="surface-panel absolute left-0 right-0 mt-1.5 rounded-xl overflow-hidden z-50 max-h-96 overflow-y-auto">
-                <div className="px-3 py-1.5 border-b border-blue-400/15 flex items-center justify-between text-[10px] uppercase tracking-wider text-[#8DA2C0] bg-[#091122]/90">
-                  <span>US · IN (30D Lag) · Crypto · On-Chain DEX</span>
+              <div className="absolute left-0 w-72 sm:w-88 mt-2 rounded-[20px] bg-[#0D1322]/95 backdrop-blur-xl border border-white/[0.12] shadow-2xl overflow-hidden z-50 max-h-96 overflow-y-auto">
+                <div className="px-3.5 py-2 border-b border-white/[0.07] flex items-center justify-between text-[11px] text-[#64748B]">
+                  <span>US · India (30d) · Crypto · Trending</span>
                   <span>{searching ? 'Searching…' : 'Enter ↵'}</span>
                 </div>
 
                 {results.length === 0 && !searching ? (
-                  <div className="px-3 py-4 text-center text-xs text-[#8DA2C0]">
-                    Type any company name, ticker, or DEX token (e.g. &ldquo;SkyAI&rdquo;, &ldquo;Tata&rdquo;, &ldquo;SOL&rdquo;)
+                  <div className="px-4 py-5 text-center text-xs text-[#94A3B8]">
+                    Type any stock name, Indian ticker, or crypto pair.
                   </div>
                 ) : (
-                  results.map((item, idx) => (
-                    <button
-                      key={`${item.symbol}-${idx}`}
-                      type="button"
-                      onMouseEnter={() => setHighlightIndex(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault()
-                        commitSymbol(item.symbol, item)
-                      }}
-                      className={`w-full px-3 py-2 flex items-center justify-between text-left transition-colors border-b border-blue-400/10 last:border-b-0 ${
-                        idx === highlightIndex ? 'bg-[#172A4D]/80' : 'hover:bg-[#13223D]/60'
-                      }`}
-                    >
-                      <div className="min-w-0 pr-2">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-num text-xs font-semibold text-[#E6EEF9] truncate">
-                            {item.displaySymbol || item.symbol}
-                          </span>
-                          {item.isCustom === 'true' && (
-                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                              Custom
+                  <div className="p-1.5 space-y-0.5">
+                    {results.map((item, idx) => (
+                      <button
+                        key={`${item.symbol}-${idx}`}
+                        type="button"
+                        onMouseEnter={() => setHighlightIndex(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          commitSymbol(item.symbol, item)
+                        }}
+                        className={`w-full px-3 py-2 rounded-xl flex items-center justify-between text-left transition-colors ${
+                          idx === highlightIndex
+                            ? 'bg-white/[0.08]'
+                            : 'hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <div className="min-w-0 pr-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-white truncate">
+                              {item.displaySymbol || item.symbol}
                             </span>
-                          )}
+                            {item.isCustom === 'true' && (
+                              <span className="text-[10px] font-medium text-amber-300">
+                                Custom
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#94A3B8] truncate">{item.name}</p>
                         </div>
-                        <p className="text-[11px] text-[#8DA2C0] truncate">{item.name}</p>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span className="font-num text-[11px] text-[#8DA2C0]">
-                          {item.currency}
-                        </span>
                         <span
-                          className={`text-[10px] font-medium px-1.5 py-0.5 rounded border whitespace-nowrap ${assetBadgeStyle(
-                            item.assetType,
-                          )}`}
+                          className={`text-[10px] font-medium px-2 py-0.5 rounded-full border shrink-0 ${assetTagTone(item.assetType)}`}
                         >
                           {assetBadgeLabel(item.assetType)}
                         </span>
-                      </div>
-                    </button>
-                  ))
+                      </button>
+                    ))}
+                  </div>
                 )}
-              </div>
-            )}
-          </div>
-
-          {/* Live Quote Header — strictly cleared when loading a new ticker or on error */}
-          <div className="flex items-center gap-2.5 pl-1">
-            {series ? (
-              <>
-                <div className="flex items-baseline gap-2">
-                  <span className="font-num text-sm font-semibold text-[#E6EEF9]">
-                    {series.displaySymbol || series.symbol}
-                  </span>
-                  <span className="text-xs text-[#8DA2C0] hidden xl:inline max-w-48 truncate">
-                    {series.displayName}
-                  </span>
-                  <span className="font-num text-base font-bold text-[#F0F6FF]">
-                    {formatPrice(displayedPrice, series.currency)}
-                  </span>
-                </div>
-                <span
-                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-num font-semibold border ${
-                    isPositive
-                      ? 'bg-emerald-500/12 text-[#10B981] border-emerald-400/30 shadow-[0_0_16px_-6px_rgba(16,185,129,0.55)]'
-                      : 'bg-rose-500/12 text-[#F43F5E] border-rose-400/30 shadow-[0_0_16px_-6px_rgba(244,63,94,0.55)]'
-                  }`}
-                >
-                  {isPositive ? (
-                    <TrendingUp className="w-3.5 h-3.5" />
-                  ) : (
-                    <TrendingDown className="w-3.5 h-3.5" />
-                  )}
-                  {formatPct(displayedChangePct)}
-                  {!replayEdgeBar && chartMode === 'line' && (
-                    <span className="text-[10px] opacity-80 font-normal ml-0.5">
-                      ({series.range ?? selectedRange})
-                    </span>
-                  )}
-                </span>
-                {replayEdgeBar && (
-                  <span className="text-[10px] font-num font-semibold px-1.5 py-0.5 rounded-md border bg-amber-500/15 text-amber-300 border-amber-400/40">
-                    REPLAY EDGE
-                  </span>
-                )}
-                <span
-                  className={`hidden md:inline-flex text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${assetBadgeStyle(
-                    series.assetType,
-                  )}`}
-                >
-                  {assetBadgeLabel(series.assetType)}
-                </span>
-              </>
-            ) : error ? (
-              <div className="flex items-center gap-2 text-xs text-rose-300 font-num">
-                <span>No quote loaded ({activeDisplaySymbol})</span>
-              </div>
-            ) : (
-              <div className="flex items-center gap-2 text-xs text-[#8DA2C0]">
-                <Activity className="w-3.5 h-3.5 animate-pulse text-sky-400" />
-                <span className="font-num">Loading {activeDisplaySymbol}…</span>
               </div>
             )}
           </div>
         </div>
 
-        {/* Right: Practice Disclaimer Pill + Refresh */}
-        <div className="flex items-center gap-2">
-          <div className="surface-inset px-2.5 py-1 rounded-full text-[10px] font-num tracking-wider text-[#8DA2C0] flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
-            <span>PRACTICE &amp; ANALYSIS ONLY — NOT FINANCIAL ADVICE</span>
-          </div>
+        {/* Right: Learn Pill + Currency Pill + Play Money Pill + Refresh */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenLearn}
+            title="Learn how candles, patterns & markets work"
+            className={`h-8 px-3 rounded-full text-xs font-medium inline-flex items-center gap-1.5 border transition-all ${
+              viewMode === 'learn'
+                ? 'bg-white text-[#070B14] border-white font-semibold'
+                : 'bg-white/[0.04] border-white/[0.08] text-[#CBD5E1] hover:text-white hover:bg-white/[0.08] hover:border-white/[0.16]'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>Learn</span>
+          </button>
+
+          <CurrencySelector />
+
+          <button
+            type="button"
+            onClick={onOpenWallet}
+            title="100% virtual Play Money sandbox — zero real money, not financial advice."
+            className="hidden lg:inline-flex items-center gap-1.5 px-3 h-8 rounded-full bg-emerald-500/[0.08] hover:bg-emerald-500/[0.14] border border-emerald-400/20 text-xs font-medium text-emerald-300 transition-colors"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+            <span>Play Money</span>
+          </button>
+
+          {/* Optional Profile Pill (Subtle Login in Guest Mode / Glowing @username when logged in) */}
+          {user ? (
+            <button
+              type="button"
+              onClick={openModal}
+              title={`Logged in as @${user.username} (${syncStatus === 'offline' ? 'Offline · saved locally' : 'Auto-synced'})`}
+              className="h-8 pl-1.5 pr-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] border border-sky-400/30 text-xs font-medium text-white inline-flex items-center gap-2 transition-all shrink-0"
+            >
+              <span className="w-5 h-5 rounded-full bg-gradient-to-br from-sky-400 to-emerald-400 text-[#070B14] font-display font-bold text-[11px] flex items-center justify-center shrink-0">
+                {user.username.slice(0, 1).toUpperCase()}
+              </span>
+              <span className="max-w-[96px] truncate">@{user.username}</span>
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  syncStatus === 'offline'
+                    ? 'bg-amber-400'
+                    : syncStatus === 'syncing'
+                      ? 'bg-sky-400 animate-pulse'
+                      : 'bg-emerald-400'
+                }`}
+              />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={openModal}
+              title="Optional profile — save Favorites, Play Money & Quiz scores"
+              className="h-8 px-3 rounded-full bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] hover:border-white/[0.18] text-xs font-medium text-[#CBD5E1] hover:text-white inline-flex items-center gap-1.5 transition-all shrink-0"
+            >
+              <User className="w-3.5 h-3.5" strokeWidth={1.75} />
+              <span>Login</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            title="Reload chart data"
-            className="surface-inset interactive-lift h-7 w-7 rounded-lg hover:border-sky-400/40 text-[#8DA2C0] hover:text-[#E6EEF9] flex items-center justify-center disabled:opacity-50"
+            title="Refresh market data"
+            aria-label="Refresh market data"
+            className="w-8 h-8 rounded-full bg-white/[0.04] border border-white/[0.08] hover:bg-white/[0.09] hover:border-white/[0.16] text-[#CBD5E1] hover:text-white flex items-center justify-center disabled:opacity-40 transition-all shrink-0"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`}
+              strokeWidth={1.75}
+            />
           </button>
-        </div>
-      </div>
-
-      {/* Row 2: Quick-Pick Chips + Mode Switcher + Timeframe Bar + Benchmark + Replay + Anomaly */}
-      <div className="px-4 py-2 border-t border-blue-400/15 bg-[#091224]/70 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span className="text-[10px] uppercase tracking-wider text-[#6F86AA] mr-1">
-            Quick:
-          </span>
-          {QUICK_PICKS.map((ticker) => {
-            const active = symbol.toUpperCase() === ticker
-            return (
-              <button
-                key={ticker}
-                type="button"
-                onClick={() => onSelectSymbol(ticker)}
-                className={`interactive-lift px-2.5 py-0.5 rounded-lg text-[11px] font-num font-medium ${
-                  active
-                    ? 'surface-pill-active'
-                    : 'surface-inset text-[#8DA2C0] hover:text-[#E6EEF9] hover:border-sky-400/35'
-                }`}
-              >
-                {ticker}
-              </button>
-            )
-          })}
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          {/* Segmented Chart Mode Switcher: Line vs Candles inside recessed track */}
-          <div
-            className="surface-inset inline-flex items-center rounded-xl p-0.5"
-            role="group"
-            aria-label="Chart display mode"
-          >
-            <button
-              type="button"
-              onClick={() => onChangeChartMode('line')}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all duration-150 ${
-                chartMode === 'line'
-                  ? 'surface-pill-active'
-                  : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
-              }`}
-            >
-              <TrendingUp className="w-3.5 h-3.5" />
-              <span>Line</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeChartMode('candles')}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all duration-150 ${
-                chartMode === 'candles'
-                  ? 'surface-pill-active'
-                  : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
-              }`}
-            >
-              <CandlestickChart className="w-3.5 h-3.5" />
-              <span>Candles</span>
-            </button>
-          </div>
-
-          {/* Dynamic Timeframe / Range Pill Bar inside recessed track */}
-          {chartMode === 'line' ? (
-            <div
-              className="surface-inset inline-flex items-center rounded-xl p-0.5"
-              role="group"
-              aria-label="Line chart time range"
-            >
-              {LINE_RANGES.map((rk) => {
-                const active = selectedRange === rk
-                const isLaggedIntraday = isIndian && (rk === '1H' || rk === '4H' || rk === '1D')
-                return (
-                  <button
-                    key={rk}
-                    type="button"
-                    onClick={() => onSelectRange(rk)}
-                    title={
-                      isLaggedIntraday
-                        ? 'Uses 1h bars inside India 30-day SEBI educational lag window'
-                        : `View ${rk} performance`
-                    }
-                    className={`px-2 py-1 rounded-lg text-[11px] font-num font-medium transition-all duration-150 ${
-                      active
-                        ? 'surface-pill-active'
-                        : isLaggedIntraday
-                          ? 'text-[#607699] hover:text-[#8DA2C0] border border-transparent'
-                          : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
-                    }`}
-                  >
-                    {rk}
-                  </button>
-                )
-              })}
-            </div>
-          ) : (
-            <div
-              className="surface-inset inline-flex items-center rounded-xl p-0.5"
-              role="group"
-              aria-label="Candlestick interval"
-            >
-              {TIMEFRAMES.map((tf) => {
-                const active = (series?.interval ?? interval) === tf.key
-                return (
-                  <button
-                    key={tf.key}
-                    type="button"
-                    onClick={() => onSelectInterval(tf.key)}
-                    className={`px-2 py-1 rounded-lg text-[11px] font-num font-medium transition-all duration-150 ${
-                      active
-                        ? 'surface-pill-active'
-                        : 'text-[#8DA2C0] hover:text-[#E6EEF9] border border-transparent'
-                    }`}
-                  >
-                    {tf.label}
-                  </button>
-                )
-              })}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={onToggleBenchmark}
-            disabled={!series || loading}
-            className={`interactive-lift inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium disabled:opacity-45 disabled:cursor-not-allowed ${
-              showBenchmark
-                ? 'surface-pill-active text-sky-200'
-                : 'surface-inset text-[#8DA2C0] hover:text-[#E6EEF9] hover:border-sky-400/35'
-            }`}
-          >
-            {benchmarkLoading ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
-            ) : (
-              <GitCompareArrows className="w-3.5 h-3.5" />
-            )}
-            <span>Compare vs {benchmarkShortLabel}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleReplay}
-            disabled={!canStartReplay && !isReplayOpen}
-            title={
-              !canStartReplay && !isReplayOpen
-                ? 'Needs at least 40 loaded candles to start Blind Bar Replay'
-                : 'Practice trading blind without seeing future candles'
-            }
-            className={`interactive-lift inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium disabled:opacity-45 disabled:cursor-not-allowed ${
-              isReplayOpen
-                ? 'surface-glow-amber text-amber-200'
-                : 'surface-inset text-[#8DA2C0] hover:text-[#E6EEF9] hover:border-amber-400/40'
-            }`}
-          >
-            <PlayCircle className="w-3.5 h-3.5" />
-            <span>Bar Replay</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleAnomalies}
-            className={`interactive-lift inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium ${
-              showAnomalies
-                ? 'surface-glow-amber text-amber-200'
-                : 'surface-inset text-[#8DA2C0] hover:text-[#E6EEF9] hover:border-sky-400/35'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Anomaly Pins</span>
-            {series && (
-              <span
-                className={`font-num text-[10px] px-1.5 py-0.2 rounded-full ${
-                  showAnomalies
-                    ? 'bg-amber-500/25 text-amber-100'
-                    : 'bg-[#132340] text-[#8DA2C0]'
-                }`}
-              >
-                {series.anomalyCount}
-              </span>
-            )}
-          </button>
-
-          {series && (
-            <span
-              title={`Source: ${series.source} (${series.cached ? 'SQLite TTL cache hit' : 'Fresh fetch'})`}
-              className="hidden xl:inline-flex items-center gap-1 text-[10px] font-num text-[#6F86AA]"
-            >
-              <Database className="w-3 h-3" />
-              {series.cached ? 'Cached' : 'Live'} · {series.source}
-            </span>
-          )}
         </div>
       </div>
     </header>

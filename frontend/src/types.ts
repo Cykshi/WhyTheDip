@@ -4,6 +4,8 @@ export type RangeKey = '1H' | '4H' | '1D' | '1W' | '1M' | '1Y' | 'ALL'
 
 export type ChartMode = 'line' | 'candles'
 
+export type ViewMode = 'home' | 'terminal' | 'learn'
+
 export type AssetType = 'US' | 'IN' | 'CRYPTO' | 'DEX'
 
 export type InspectorTab = 'xray' | 'whatif' | 'wallet'
@@ -57,6 +59,8 @@ export interface CandlesResponse {
   currency: string
   source: string
   isLagged?: boolean
+  isDelayed30d?: boolean
+  asOfDate?: string
   lagNote?: string | null
   notice?: string | null
   latestPrice: number
@@ -68,8 +72,10 @@ export interface CandlesResponse {
   anomalyCount: number
   candleCount: number
   cached: boolean
+  stale?: boolean
   staleFallback?: boolean
-  fetchedAt: number
+  staleReason?: string
+  fetchedAt: number | string
   ttlSeconds: number
   candles: CandleData[]
 }
@@ -107,11 +113,35 @@ export interface WhatIfResponse {
   equityCurve: EquityPoint[]
 }
 
+export type CatalystMatchLevel = 'event' | 'news' | 'market' | 'noise'
+
 export interface CatalystHeadline {
   title: string
+  source?: string
   publisher: string
+  publishedDate?: string
   url: string
   publishedAt: number
+}
+
+export interface CatalystCorporateEvent {
+  type: 'earnings' | 'split' | 'dividend'
+  label: string
+  detail: string
+  date: string
+  epsActual?: number | null
+  epsEstimate?: number | null
+  surprisePct?: number | null
+}
+
+export interface CatalystBenchmarkContext {
+  benchmarkSymbol: string
+  benchmarkName: string
+  benchmarkChangePct: number
+  assetChangePct: number
+  driver: 'market' | 'specific' | 'mixed'
+  driverLabel: string
+  note: string
 }
 
 export interface CatalystEarningsEvent {
@@ -125,20 +155,24 @@ export interface CatalystEarningsEvent {
 export interface CatalystResponse {
   symbol: string
   displaySymbol: string
-  timestamp: number
+  timestamp?: number
   date: string
+  dateFormatted?: string
   interval: IntervalKey
-  tier: 'technical' | 'earnings' | 'news' | 'no_news'
+  matchLevel: CatalystMatchLevel
   label: string
-  contextBadge: string
-  benchmarkSymbol: string | null
-  benchmarkLabel: string | null
-  benchmarkChangePct: number | null
-  candleChangePct: number | null
   summary: string
-  earningsEvent: CatalystEarningsEvent | null
+  event: CatalystCorporateEvent | null
+  benchmarkContext: CatalystBenchmarkContext | null
   headlines: CatalystHeadline[]
-  aiSynthesized: boolean
+  tier?: 'technical' | 'earnings' | 'news' | 'no_news'
+  contextBadge?: string
+  benchmarkSymbol?: string | null
+  benchmarkLabel?: string | null
+  benchmarkChangePct?: number | null
+  candleChangePct?: number | null
+  earningsEvent?: CatalystEarningsEvent | null
+  aiSynthesized?: boolean
   cached: boolean
 }
 
@@ -246,16 +280,24 @@ export const REASON_TAGS: readonly ReasonTag[] = [
   'Just testing / FOMO',
 ] as const
 
+export type PracticeTradeMode = 'live' | 'time-machine'
+
 export interface PracticePosition {
   id: string
   symbol: string
   displaySymbol: string
+  name?: string
   currency: '$' | '₹'
+  nativeCurrency?: 'USD' | 'INR'
   assetType: AssetType
   amount: number
+  investedAmount?: number
   entryPrice: number
   shares: number
   entryTime: number
+  entryDate?: string
+  boughtFromPastDate?: boolean
+  mode?: PracticeTradeMode
   openedAt: number
   reasonTag: ReasonTag
   note: string
@@ -278,6 +320,8 @@ export interface ClosedPracticeTrade {
   maxDrawdownPct?: number
   entryTime: number
   exitTime: number
+  entryDate?: string
+  mode?: PracticeTradeMode
   closedAt: number
   reasonTag: ReasonTag
   note: string
@@ -312,4 +356,134 @@ export interface ReplayClosedResult {
   returnPct: number
   maxDrawdownPct: number
   loggedToWallet: boolean
+}
+
+export interface MarketCardItem {
+  symbol: string
+  displaySymbol: string
+  name: string
+  assetType: AssetType
+  currency: string
+  price: number
+  changePct: number
+  sparkline: number[]
+  zScore: number
+  volumeRatio: number
+  isAnomaly: boolean
+  isLagged: boolean
+  isDelayed30d?: boolean
+  asOfDate?: string
+  volume24h?: number | null
+  liquidityUsd?: number | null
+  network?: string
+  dexName?: string
+}
+
+export interface DipSpotlightItem extends MarketCardItem {
+  spotlightSummary: string
+}
+
+export interface HomeFeedResponse {
+  usStocks: MarketCardItem[]
+  indiaStocks: MarketCardItem[]
+  crypto: MarketCardItem[]
+  trendingDex: MarketCardItem[]
+  dipSpotlight: DipSpotlightItem[]
+  indiaLagNote: string
+  cached: boolean
+  stale?: boolean
+  staleReason?: string
+  fetchedAt: number | string
+}
+
+export interface HighlightItem {
+  symbol: string
+  displaySymbol: string
+  name: string
+  assetType: AssetType
+  currency: string
+}
+
+export type CurrencyCode =
+  | 'USD'
+  | 'INR'
+  | 'CNY'
+  | 'KRW'
+  | 'EUR'
+  | 'GBP'
+  | 'JPY'
+  | 'AED'
+  | 'SGD'
+  | 'CAD'
+  | 'AUD'
+
+export type DisplayCurrencyMode = 'AUTO' | CurrencyCode
+
+export interface FxRatesResponse {
+  base: string
+  rates: Record<string, number>
+  source: string
+  updatedAt: string
+  isFallback: boolean
+  cached?: boolean
+}
+
+export type NewsCategory = 'all' | 'stocks' | 'crypto'
+
+export interface NewsItem {
+  id: string
+  title: string
+  summary: string
+  url: string
+  source: string
+  category: 'stocks' | 'crypto'
+  publishedAt: number
+  imageUrl: string | null
+  relatedSymbol: string | null
+}
+
+export interface NewsFeedResponse {
+  category: NewsCategory
+  items: NewsItem[]
+  stocksCount: number
+  cryptoCount: number
+  cached: boolean
+  fetchedAt: number
+}
+
+export type LearnChallengeMarket = 'all' | 'us' | 'india' | 'crypto'
+
+export interface NormalizedChallengeBar {
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+}
+
+export interface LearnChallengeResponse {
+  roundId: string
+  market: 'us' | 'india' | 'crypto'
+  beforeBars: NormalizedChallengeBar[]
+  afterBars: NormalizedChallengeBar[]
+  clues: {
+    recentTrend: string
+    lastCandleLabel: string
+    volumeSignal: string
+  }
+  reveal: {
+    symbol: string
+    displaySymbol: string
+    name: string
+    assetType: AssetType
+    nativeCurrency: 'USD' | 'INR'
+    isDelayed30d: boolean
+    splitDate: string
+    endDate: string
+    realEntryPrice: number
+    realExitPrice: number
+    returnPct: number
+    direction: 'up' | 'down'
+    takeaway: string
+  }
 }

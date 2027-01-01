@@ -1,26 +1,43 @@
-import { ExternalLink, ShieldCheck } from 'lucide-react'
+import { ExternalLink } from 'lucide-react'
+import { useCurrency } from '../context/CurrencyContext'
 
 export function Footer() {
+  const { fxSource } = useCurrency()
+
   return (
-    <footer className="border-t border-blue-400/15 bg-[#060C18]/90 backdrop-blur-md px-4 py-3.5 text-[11px] text-[#8DA2C0]">
-      <div className="max-w-[1680px] mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
-        <div className="flex items-start sm:items-center gap-2">
-          <ShieldCheck className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5 sm:mt-0" />
-          <p className="leading-relaxed">
-            WhyTheDip is an open-source educational chart simulator. No real money, no
-            investment advice, and historical simulations do not predict future outcomes.
-          </p>
+    <footer className="border-t border-white/[0.06] bg-[#070B14] px-6 py-4 text-xs text-[#64748B]">
+      <div className="max-w-[1480px] mx-auto flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+        <div className="flex items-center gap-2">
+          <span
+            className="w-1.5 h-1.5 rounded-full bg-emerald-400/80 shrink-0"
+            aria-hidden="true"
+          />
+          <span className="text-[#94A3B8]">
+            Play Money Sandbox · Zero real money · Educational tool, not financial advice
+          </span>
         </div>
 
-        <a
-          href="https://www.tradingview.com"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1.5 text-[#E6EEF9] hover:text-sky-300 transition-colors shrink-0 font-medium"
-        >
-          <span>Charting powered by TradingView Lightweight Charts™</span>
-          <ExternalLink className="w-3 h-3" />
-        </a>
+        <div className="flex items-center gap-4">
+          {fxSource === 'open-er-api' && (
+            <a
+              href="https://www.exchangerate-api.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[#64748B] hover:text-[#CBD5E1] transition-colors"
+            >
+              FX: ExchangeRate-API
+            </a>
+          )}
+          <a
+            href="https://www.tradingview.com"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-[#94A3B8] hover:text-white transition-colors"
+          >
+            <span>Charts by TradingView Lightweight Charts™</span>
+            <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
+          </a>
+        </div>
       </div>
     </footer>
   )

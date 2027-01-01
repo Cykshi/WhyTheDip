@@ -3,9 +3,11 @@ node_modules/
 .venv/
 venv/
 
-# Build outputs
+# Build & tool caches
 dist/
+frontend/dist/
 build/
+.vite/
 *.tsbuildinfo
 
 # Python artifacts
@@ -13,6 +15,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+.pytest_cache/
 
 # Databases & local caches
 *.db
@@ -24,7 +27,10 @@ __pycache__/
 # Environment files
 .env
 .env.local
+*.env
 .env.*.local
+!.env.example
+!**/.env.example
 
 # OS & editor artifacts
 .DS_Store

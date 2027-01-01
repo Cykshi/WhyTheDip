@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -24,9 +25,25 @@ from cache import (  # noqa: E402
     set_namespace_cached,
 )
 from candle_math import compute_what_if, enrich_candles  # noqa: E402
-from catalyst_engine import analyze_catalyst  # noqa: E402
+from catalyst import get_historical_catalyst  # noqa: E402
 from dossier import get_company_dossier  # noqa: E402
+from fx_rates import get_fx_rates  # noqa: E402
+from home_feed import get_batch_quotes, get_home_feed  # noqa: E402
+from learn_challenge import generate_learn_challenge  # noqa: E402
+from news_feed import get_news_feed  # noqa: E402
+from profiles import (  # noqa: E402
+    ProfileError,
+    change_password,
+    delete_user_account,
+    get_profile_by_token,
+    init_profiles_db,
+    login_user,
+    logout_session,
+    register_user,
+    sync_profile_data,
+)
 from market_data import (  # noqa: E402
+    SEBI_LAG_DAYS,
     VALID_INTERVALS,
     VALID_RANGES,
     DexRateLimitError,
@@ -35,6 +52,7 @@ from market_data import (  # noqa: E402
     fetch_candles_for_range,
     get_ttl_seconds_for_range,
     is_dex_symbol,
+    is_indian_equity,
     normalize_interval,
     normalize_range,
     normalize_symbol,
@@ -45,6 +63,7 @@ from market_data import (  # noqa: E402
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_cache()
+    init_profiles_db()
     yield
 
 
@@ -77,6 +96,7 @@ def _build_cors_config() -> dict[str, Any]:
             "allow_credentials": False,
             "allow_methods": ["*"],
             "allow_headers": ["*"],
+            "expose_headers": ["Retry-After"],
         }
 
     return {
@@ -85,6 +105,7 @@ def _build_cors_config() -> dict[str, Any]:
         "allow_credentials": True,
         "allow_methods": ["*"],
         "allow_headers": ["*"],
+        "expose_headers": ["Retry-After"],
     }
 
 
@@ -97,6 +118,81 @@ class WhatIfRequest(BaseModel):
     range: str | None = Field(default=None)
     entryTime: int = Field(..., gt=0)
     amount: float = Field(..., gt=0, le=100_000_000)
+
+
+class QuotesRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list, max_length=15)
+
+
+class ProfileRegisterRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=32)
+    password: str = Field(..., min_length=1, max_length=128)
+    initialData: dict[str, Any] | None = Field(default=None)
+
+
+class ProfileLoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=32)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class ProfileSyncRequest(BaseModel):
+    highlights: list[Any] | None = Field(default=None)
+    wallet: dict[str, Any] | None = Field(default=None)
+    testScores: dict[str, Any] | None = Field(default=None)
+    preferences: dict[str, Any] | None = Field(default=None)
+
+
+class ProfilePasswordRequest(BaseModel):
+    currentPassword: str = Field(..., min_length=1, max_length=128)
+    newPassword: str = Field(..., min_length=1, max_length=128)
+
+
+class ProfileDeleteRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+STALE_CACHE_REASON = (
+    "Live feed is temporarily slow or unavailable — showing last saved data."
+)
+
+
+def _utc_iso_from_ts(ts: float | None = None) -> str:
+    dt = (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        if ts is not None
+        else datetime.now(timezone.utc)
+    )
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _get_client_ip(request: Request) -> str:
+    if os.getenv("TRUST_PROXY_HEADERS", "").strip() == "1":
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _raise_profile_http(exc: ProfileError) -> None:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    raise HTTPException(
+        status_code=exc.status_code,
+        detail=exc.message,
+        headers=headers,
+    ) from exc
+
+
+def _extract_bearer_token(authorization: str | None) -> str:
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing Authorization header.")
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(status_code=401, detail="Invalid Authorization header.")
+    return parts[1].strip()
 
 
 def _assemble_series_payload(
@@ -125,6 +221,10 @@ def _assemble_series_payload(
     range_change_pct = (range_change_abs / first_close * 100.0) if first_close > 0 else 0.0
 
     anomaly_count = sum(1 for c in enriched if c["isAnomaly"])
+    as_of_date = datetime.fromtimestamp(int(latest["time"]), tz=timezone.utc).strftime(
+        "%Y-%m-%d"
+    )
+    is_delayed_30d = bool(is_lagged or is_indian_equity(meta["symbol"]))
 
     return {
         "symbol": meta["symbol"],
@@ -137,6 +237,8 @@ def _assemble_series_payload(
         "currency": meta["currency"],
         "source": source,
         "isLagged": is_lagged,
+        "isDelayed30d": is_delayed_30d,
+        "asOfDate": as_of_date,
         "lagNote": lag_note,
         "notice": notice,
         "latestPrice": round(latest_price, 6),
@@ -149,6 +251,16 @@ def _assemble_series_payload(
         "candleCount": len(enriched),
         "candles": enriched,
     }
+
+
+def _ensure_delay_fields(result: dict[str, Any], norm_symbol: str) -> dict[str, Any]:
+    """Backfill asOfDate and isDelayed30d cleanly for older SQLite cache entries."""
+    if "isDelayed30d" not in result:
+        result["isDelayed30d"] = bool(result.get("isLagged") or is_indian_equity(norm_symbol))
+    if not result.get("asOfDate") and result.get("candles"):
+        last_ts = int(result["candles"][-1]["time"])
+        result["asOfDate"] = datetime.fromtimestamp(last_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    return result
 
 
 def _load_or_fetch_series(
@@ -169,7 +281,7 @@ def _load_or_fetch_series(
         cached = get_namespace_cached("candles", cache_key, ttl_seconds=ttl)
         if cached is not None:
             payload, fetched_at = cached
-            result = dict(payload)
+            result = _ensure_delay_fields(dict(payload), norm_symbol)
             result["cached"] = True
             result["fetchedAt"] = int(fetched_at)
             result["ttlSeconds"] = ttl
@@ -184,13 +296,18 @@ def _load_or_fetch_series(
             stale = get_namespace_cached("candles", cache_key, ttl_seconds=ttl, allow_stale=True)
             if stale is not None:
                 payload, fetched_at = stale
-                result = dict(payload)
+                result = _ensure_delay_fields(dict(payload), norm_symbol)
                 result["cached"] = True
+                result["stale"] = True
                 result["staleFallback"] = True
-                result["fetchedAt"] = int(fetched_at)
+                result["staleReason"] = STALE_CACHE_REASON
+                result["fetchedAt"] = _utc_iso_from_ts(fetched_at)
                 result["ttlSeconds"] = ttl
                 return result, True
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Market data feed is temporarily unavailable. Please try again shortly.",
+            ) from exc
 
         payload = _assemble_series_payload(
             meta=fetched["meta"],
@@ -212,7 +329,7 @@ def _load_or_fetch_series(
     cached = get_cached(norm_symbol, norm_interval)
     if cached is not None:
         payload, fetched_at = cached
-        result = dict(payload)
+        result = _ensure_delay_fields(dict(payload), norm_symbol)
         # Backfill rangeChange fields cleanly for any older Milestone 2 cache entries
         if "rangeChangePct" not in result and result.get("candles"):
             c_list = result["candles"]
@@ -237,13 +354,18 @@ def _load_or_fetch_series(
         stale = get_cached(norm_symbol, norm_interval, allow_stale=True)
         if stale is not None:
             payload, fetched_at = stale
-            result = dict(payload)
+            result = _ensure_delay_fields(dict(payload), norm_symbol)
             result["cached"] = True
+            result["stale"] = True
             result["staleFallback"] = True
-            result["fetchedAt"] = int(fetched_at)
+            result["staleReason"] = STALE_CACHE_REASON
+            result["fetchedAt"] = _utc_iso_from_ts(fetched_at)
             result["ttlSeconds"] = get_ttl_seconds(norm_interval, is_dex=is_dex)
             return result, True
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Market data feed is temporarily unavailable. Please try again shortly.",
+        ) from exc
 
     payload = _assemble_series_payload(
         meta=fetched["meta"],
@@ -271,7 +393,10 @@ def _load_or_fetch_series(
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {
+        "ok": True,
         "status": "ok",
+        "timestamp": _utc_iso_from_ts(),
+        "indiaLagDays": SEBI_LAG_DAYS,
         "service": "WhyTheDip",
         "milestone": "v3.0",
         "intervals": list(VALID_INTERVALS),
@@ -340,18 +465,62 @@ def api_what_if(body: WhatIfRequest) -> dict[str, Any]:
 @app.get("/api/catalyst")
 def api_catalyst(
     symbol: str = Query(..., min_length=1, max_length=128),
-    timestamp: int = Query(..., gt=0),
+    date: str | None = Query(default=None, max_length=32),
+    timestamp: int | None = Query(default=None, gt=0),
     interval: str = Query(default="1d"),
+    changePct: float | None = Query(default=None),
+    volumeRatio: float | None = Query(default=None),
+    name: str | None = Query(default=None, max_length=160),
+    assetType: str | None = Query(default=None, max_length=24),
 ) -> dict[str, Any]:
     try:
         normalize_interval(interval)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    resolved_date = (date or "").strip()
+    if not resolved_date:
+        if timestamp is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either 'date' (YYYY-MM-DD) or 'timestamp'.",
+            )
+        resolved_date = datetime.fromtimestamp(int(timestamp), tz=timezone.utc).strftime(
+            "%Y-%m-%d"
+        )
+
     try:
-        return analyze_catalyst(symbol=symbol, timestamp=timestamp, interval=interval)
+        return get_historical_catalyst(
+            symbol=symbol,
+            target_date_str=resolved_date,
+            change_pct=changePct,
+            volume_ratio=volumeRatio,
+            name=name,
+            asset_type=assetType,
+            interval=interval,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503,
+            detail="News & catalyst lookup is temporarily unavailable. Please try again shortly.",
+        ) from exc
+
+
+@app.get("/api/learn/challenge")
+def api_learn_challenge(
+    market: str = Query(default="all", pattern="^(all|us|india|crypto)$"),
+    exclude: str | None = Query(default=None, max_length=512),
+) -> dict[str, Any]:
+    exclude_list = [s.strip() for s in (exclude or "").split(",") if s.strip()]
+    try:
+        return generate_learn_challenge(market=market, exclude_symbols=exclude_list)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Challenge chart feed is temporarily unavailable. Please try again shortly.",
+        ) from exc
 
 
 @app.get("/api/dossier")
@@ -361,7 +530,50 @@ def api_dossier(
     try:
         return get_company_dossier(symbol)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Company info is temporarily unavailable. Please try again shortly.",
+        ) from exc
+
+
+@app.get("/api/fx")
+def api_fx() -> dict[str, Any]:
+    return get_fx_rates()
+
+
+@app.get("/api/news")
+async def api_news(
+    category: str = Query(default="all", pattern="^(all|stocks|crypto)$"),
+) -> dict[str, Any]:
+    return await get_news_feed(category=category)
+
+
+@app.get("/api/home")
+def api_home() -> dict[str, Any]:
+    try:
+        return get_home_feed()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Market data feed is temporarily unavailable. Please try again shortly.",
+        ) from exc
+
+
+@app.post("/api/quotes")
+def api_quotes(body: QuotesRequest) -> dict[str, Any]:
+    try:
+        quotes = get_batch_quotes(body.symbols)
+        any_stale = any(bool(q.get("stale")) for q in quotes)
+        resp: dict[str, Any] = {"quotes": quotes}
+        if any_stale:
+            resp["stale"] = True
+            resp["staleReason"] = STALE_CACHE_REASON
+        return resp
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Live quote feed is temporarily unavailable. Please try again shortly.",
+        ) from exc
 
 
 @app.get("/api/benchmark")
@@ -387,3 +599,91 @@ def api_benchmark(
         }
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+# ============================================================================
+# OPTIONAL USER PROFILE & AUTO-SYNC ENDPOINTS (ID + Password Only)
+# ============================================================================
+
+
+@app.post("/api/profile/register")
+def api_profile_register(body: ProfileRegisterRequest, request: Request) -> dict[str, Any]:
+    try:
+        return register_user(
+            body.username,
+            body.password,
+            body.initialData,
+            client_ip=_get_client_ip(request),
+        )
+    except ProfileError as exc:
+        _raise_profile_http(exc)
+
+
+@app.post("/api/profile/login")
+def api_profile_login(body: ProfileLoginRequest, request: Request) -> dict[str, Any]:
+    try:
+        return login_user(
+            body.username,
+            body.password,
+            client_ip=_get_client_ip(request),
+        )
+    except ProfileError as exc:
+        _raise_profile_http(exc)
+
+
+@app.get("/api/profile/me")
+def api_profile_me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    token = _extract_bearer_token(authorization)
+    try:
+        return get_profile_by_token(token)
+    except ProfileError as exc:
+        _raise_profile_http(exc)
+
+
+@app.put("/api/profile/sync")
+def api_profile_sync(
+    body: ProfileSyncRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    token = _extract_bearer_token(authorization)
+    payload = body.model_dump(exclude_none=True)
+    try:
+        return sync_profile_data(token, payload)
+    except ProfileError as exc:
+        _raise_profile_http(exc)
+
+
+@app.post("/api/profile/password")
+def api_profile_password(
+    body: ProfilePasswordRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    token = _extract_bearer_token(authorization)
+    try:
+        return change_password(token, body.currentPassword, body.newPassword)
+    except ProfileError as exc:
+        _raise_profile_http(exc)
+
+
+@app.post("/api/profile/logout")
+def api_profile_logout(
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    token = ""
+    if authorization:
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            token = parts[1].strip()
+    return logout_session(token)
+
+
+@app.delete("/api/profile/me")
+def api_profile_delete(
+    body: ProfileDeleteRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    token = _extract_bearer_token(authorization)
+    try:
+        return delete_user_account(token, body.password)
+    except ProfileError as exc:
+        _raise_profile_http(exc)
