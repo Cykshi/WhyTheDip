@@ -29,7 +29,7 @@ import {
   isNetworkApiError,
   pingHealth,
 } from './api/client'
-import { normalizeCurrencyCode, useCurrency } from './context/CurrencyContext'
+import { useCurrency } from './context/CurrencyContext'
 import { useBinanceLiveStream } from './hooks/useBinanceLiveStream'
 import { BarReplayControls, type ReplaySpeed } from './components/BarReplayControls'
 import { CandleChart } from './components/CandleChart'
@@ -38,6 +38,7 @@ import { CompanyDossier } from './components/CompanyDossier'
 import { Footer } from './components/Footer'
 import { HomeScreen } from './components/HomeScreen'
 import { LearnersGuide } from './components/LearnersGuide'
+import { LivePriceReadout } from './components/LivePriceReadout'
 import { PracticeWallet } from './components/PracticeWallet'
 import { ProfileModal } from './components/ProfileModal'
 import { StatusBanner } from './components/StatusBanner'
@@ -202,7 +203,6 @@ export default function App() {
   const {
     formatMoney: formatDisplayMoney,
     getEffectiveCurrency,
-    isConverted,
   } = useCurrency()
   const { showToast } = useToast()
   const initialRoute = useMemo(() => readInitialRoute(), [])
@@ -692,11 +692,11 @@ export default function App() {
     return displayedCandles[displayedCandles.length - 1]
   }, [isBlindReplayActive, displayedCandles])
 
-  // Live 1-Second Binance WebSocket Stream (standard Crypto pairs only, paused in Replay)
+  // Live 1-Second Binance WebSocket Stream (zero-re-render pub-sub; throttled 2.5s only for Play Money tab)
   const {
     isLive: isBinanceLive,
-    latestTick: binanceLiveTick,
-    tickFlash: liveTickFlash,
+    subscribe: subscribeLiveTick,
+    throttledTick: binanceThrottledTick,
   } = useBinanceLiveStream({
     symbol: series?.symbol ?? symbol,
     assetType: series?.assetType,
@@ -706,38 +706,40 @@ export default function App() {
       Boolean(series) &&
       !isBlindReplayActive &&
       !loading,
+    emitThrottled: activeTab === 'wallet',
+    throttleMs: 2500,
   })
 
-  const activeLiveTick = useMemo(() => {
-    if (!binanceLiveTick || !series || isBlindReplayActive) return null
+  const activeThrottledTick = useMemo(() => {
+    if (!binanceThrottledTick || !series || isBlindReplayActive) return null
     if (
-      binanceLiveTick.symbol.toUpperCase() !== series.symbol.toUpperCase() ||
-      binanceLiveTick.interval !== series.interval
+      binanceThrottledTick.symbol.toUpperCase() !== series.symbol.toUpperCase() ||
+      binanceThrottledTick.interval !== series.interval
     ) {
       return null
     }
-    return binanceLiveTick
-  }, [binanceLiveTick, series, isBlindReplayActive])
+    return binanceThrottledTick
+  }, [binanceThrottledTick, series, isBlindReplayActive])
 
   const executionBar = useMemo(() => {
     if (replayEdgeBar) return replayEdgeBar
     if (displayedCandles.length > 0) {
       const last = displayedCandles[displayedCandles.length - 1]
-      if (activeLiveTick && activeLiveTick.time >= last.time) {
+      if (activeThrottledTick && activeThrottledTick.time >= last.time) {
         return {
           ...last,
-          time: activeLiveTick.time,
-          open: activeLiveTick.open,
-          high: activeLiveTick.high,
-          low: activeLiveTick.low,
-          close: activeLiveTick.close,
-          volume: activeLiveTick.volume,
+          time: activeThrottledTick.time,
+          open: activeThrottledTick.open,
+          high: activeThrottledTick.high,
+          low: activeThrottledTick.low,
+          close: activeThrottledTick.close,
+          volume: activeThrottledTick.volume,
         }
       }
       return last
     }
     return null
-  }, [replayEdgeBar, displayedCandles, activeLiveTick])
+  }, [replayEdgeBar, displayedCandles, activeThrottledTick])
 
   const stepReplayForward = useCallback(() => {
     if (!series || replayIndex === null) return
@@ -1170,28 +1172,14 @@ export default function App() {
     series?.asOfDate ?? (executionBar ? formatUnixToIsoDate(executionBar.time) : null)
   const seriesAsOfShort = formatLagShortDate(seriesAsOfIso)
 
-  const displayedPrice = replayEdgeBar
-    ? replayEdgeBar.close
-    : (activeLiveTick?.close ?? series?.latestPrice ?? 0)
-  const displayedChangePct = useMemo(() => {
-    if (replayEdgeBar) return replayEdgeBar.pctChange
-    if (activeLiveTick && series && series.candles.length > 0) {
-      if (chartMode === 'line') {
-        const firstClose = series.candles[0].close
-        return firstClose > 0
-          ? ((activeLiveTick.close - firstClose) / firstClose) * 100
-          : (series.rangeChangePct ?? series.changePct)
-      }
-      const prevClose = series.previousClose
-      if (prevClose > 0) {
-        return ((activeLiveTick.close - prevClose) / prevClose) * 100
-      }
-    }
-    return chartMode === 'line'
-      ? (series?.rangeChangePct ?? series?.changePct ?? 0)
-      : (series?.changePct ?? 0)
-  }, [replayEdgeBar, activeLiveTick, series, chartMode])
-  const isPositive = displayedChangePct >= 0
+  const isPositive = useMemo(() => {
+    if (replayEdgeBar) return replayEdgeBar.pctChange >= 0
+    const pct =
+      chartMode === 'line'
+        ? (series?.rangeChangePct ?? series?.changePct ?? 0)
+        : (series?.changePct ?? 0)
+    return pct >= 0
+  }, [replayEdgeBar, series, chartMode])
   const activeDisplaySymbol = series?.displaySymbol || symbolLabel
 
   const benchmarkShortLabel = (() => {
@@ -1373,57 +1361,19 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Inline Live Price & Plain-English Change Pill */}
-                  <div className="flex items-baseline flex-wrap gap-2 shrink-0">
-                    {series ? (
-                      <>
-                        <span
-                          className={`font-display text-2xl font-bold tracking-[-0.03em] tabular-nums leading-none transition-colors duration-300 ${
-                            liveTickFlash === 'up'
-                              ? 'text-emerald-300'
-                              : liveTickFlash === 'down'
-                                ? 'text-rose-300'
-                                : 'text-white'
-                          }`}
-                        >
-                          {formatDisplayMoney(displayedPrice, series.currency)}
-                        </span>
-                        {isConverted(series.currency) && (
-                          <span
-                            title={`Converted from ${normalizeCurrencyCode(series.currency)} using daily reference FX`}
-                            className="text-[10px] font-medium text-[#94A3B8] bg-white/[0.05] border border-white/[0.08] rounded-full px-1.5 py-0.5 cursor-help"
-                          >
-                            {getEffectiveCurrency(series.currency)}
-                          </span>
-                        )}
-                        <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold tabular-nums ${
-                            isPositive
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : 'bg-rose-500/15 text-rose-300'
-                          }`}
-                        >
-                          <span>{isPositive ? 'Up' : 'Down'}</span>
-                          <span>{Math.abs(displayedChangePct).toFixed(2)}%</span>
-                          <span className="opacity-75 font-normal hidden sm:inline">
-                            {replayEdgeBar
-                              ? 'bar'
-                              : chartMode === 'line'
-                                ? isIndian
-                                  ? `· ${series.range ?? selectedRange} (${seriesAsOfShort})`
-                                  : `· ${series.range ?? selectedRange}`
-                                : isIndian
-                                  ? `· ${seriesAsOfShort}`
-                                  : 'today'}
-                          </span>
-                        </span>
-                      </>
-                    ) : (
-                      <span className="text-xs text-[#64748B]">
-                        {loading ? 'Loading price…' : '—'}
-                      </span>
-                    )}
-                  </div>
+                  {/* Isolated Live Price & Plain-English Change Pill (zero App re-renders on live ticks) */}
+                  <LivePriceReadout
+                    series={series}
+                    replayEdgeBar={replayEdgeBar}
+                    chartMode={chartMode}
+                    selectedRange={selectedRange}
+                    isIndian={isIndian}
+                    seriesAsOfShort={seriesAsOfShort}
+                    isBlindReplayActive={isBlindReplayActive}
+                    loading={loading}
+                    activeDisplaySymbol={activeDisplaySymbol}
+                    subscribeLiveTick={subscribeLiveTick}
+                  />
                 </div>
 
                 {/* Compact Single-Row Control Bar */}
@@ -1680,7 +1630,7 @@ export default function App() {
                         benchmark={benchmark}
                         isReplayActive={isBlindReplayActive}
                         isPickingReplayCutoff={isPickingReplayCutoff}
-                        liveTick={activeLiveTick}
+                        subscribeLiveTick={subscribeLiveTick}
                         isMeasureActive={isMeasureActive}
                         onExitMeasure={() => setIsMeasureActive(false)}
                         showTrendLine={showTrendLine}

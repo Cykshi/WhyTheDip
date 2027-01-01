@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AreaSeries,
   CandlestickSeries,
@@ -26,7 +26,7 @@ import {
   isIntradayInterval,
 } from '../api/client'
 import { formatValueInCurrency, useCurrency } from '../context/CurrencyContext'
-import type { BinanceLiveTick } from '../hooks/useBinanceLiveStream'
+import type { BinanceLiveTick, LiveTickSubscribe } from '../hooks/useBinanceLiveStream'
 import type {
   AssetType,
   BenchmarkResponse,
@@ -57,6 +57,7 @@ interface CandleChartProps {
   isReplayActive: boolean
   isPickingReplayCutoff: boolean
   liveTick?: BinanceLiveTick | null
+  subscribeLiveTick?: LiveTickSubscribe
   isMeasureActive: boolean
   onExitMeasure: () => void
   showTrendLine: boolean
@@ -95,7 +96,7 @@ function formatDurationSpan(seconds: number): string {
   return `${days} ${days === 1 ? 'day' : 'days'}`
 }
 
-export function CandleChart({
+export const CandleChart = memo(function CandleChart({
   symbol,
   displaySymbol,
   assetType,
@@ -114,6 +115,7 @@ export function CandleChart({
   isReplayActive,
   isPickingReplayCutoff,
   liveTick,
+  subscribeLiveTick,
   isMeasureActive,
   onExitMeasure,
   showTrendLine,
@@ -889,103 +891,116 @@ export function CandleChart({
     setLiveSmaValue(points.length > 0 ? nextMap.get(candles[candles.length - 1].time) ?? null : null)
   }, [showTrendLine, candles, fxFactor, chartMode])
 
-  // 8. Live 1-Second Binance WebSocket Incremental Updates (exact fxFactor scaling)
-  useEffect(() => {
-    if (!liveTick || isReplayActive || candles.length === 0) return
-    if (
-      liveTick.symbol.toUpperCase() !== symbol.toUpperCase() ||
-      liveTick.interval !== interval
-    ) {
-      return
-    }
-    const primarySeries = primarySeriesRef.current
-    if (!primarySeries) return
-
-    // Guard: never send out-of-order timestamps to Lightweight Charts v5
-    if (liveTick.time < lastLoadedBarTimeRef.current) return
-
-    const convOpen = liveTick.open * fxFactor
-    const convHigh = liveTick.high * fxFactor
-    const convLow = liveTick.low * fxFactor
-    const convClose = liveTick.close * fxFactor
-
-    if (chartMode === 'line') {
-      const lastBar = candles[candles.length - 1]
-      const prevBarClose =
-        liveTick.time === lastBar.time && candles.length >= 2
-          ? candles[candles.length - 2].close
-          : lastBar.close
-      const isUp = liveTick.close >= prevBarClose
-      ;(primarySeries as ISeriesApi<'Area'>).update({
-        time: liveTick.time as UTCTimestamp,
-        value: convClose,
-        lineColor: isUp ? '#10B981' : '#F43F5E',
-        topColor: isUp ? 'rgba(16, 185, 129, 0.22)' : 'rgba(244, 63, 94, 0.22)',
-        bottomColor: isUp ? 'rgba(16, 185, 129, 0.00)' : 'rgba(244, 63, 94, 0.00)',
-      })
-    } else {
-      ;(primarySeries as ISeriesApi<'Candlestick'>).update({
-        time: liveTick.time as UTCTimestamp,
-        open: convOpen,
-        high: convHigh,
-        low: convLow,
-        close: convClose,
-      })
-      volumeSeriesRef.current?.update({
-        time: liveTick.time as UTCTimestamp,
-        value: liveTick.volume,
-        color:
-          liveTick.close < liveTick.open
-            ? 'rgba(244, 63, 94, 0.32)'
-            : 'rgba(16, 185, 129, 0.32)',
-      })
-    }
-
-    lastLoadedBarTimeRef.current = liveTick.time
-
-    // Keep HUD hover map synced with live OHLC
-    const existing = candleMapRef.current.get(liveTick.time) ?? candles[candles.length - 1]
-    if (existing) {
-      const pct =
-        liveTick.open > 0 ? ((liveTick.close - liveTick.open) / liveTick.open) * 100 : 0
-      candleMapRef.current.set(liveTick.time, {
-        ...existing,
-        time: liveTick.time,
-        open: liveTick.open,
-        high: liveTick.high,
-        low: liveTick.low,
-        close: liveTick.close,
-        volume: liveTick.volume,
-        pctChange: Number(pct.toFixed(2)),
-        direction:
-          liveTick.close > liveTick.open
-            ? 'bullish'
-            : liveTick.close < liveTick.open
-              ? 'bearish'
-              : 'neutral',
-      })
-    }
-
-    // Keep final SMA-20 point synced cleanly on live ticks
-    if (showTrendLine && smaSeriesRef.current && candles.length >= 20) {
-      const lastLoaded = candles[candles.length - 1]
-      const prior19 =
-        liveTick.time === lastLoaded.time
-          ? candles.slice(-20, -1)
-          : candles.slice(-19)
-      if (prior19.length === 19) {
-        let sum = liveTick.close
-        for (const bar of prior19) sum += bar.close
-        const liveSma = sum / 20
-        smaMapRef.current.set(liveTick.time, liveSma)
-        smaSeriesRef.current.update({
-          time: liveTick.time as UTCTimestamp,
-          value: liveSma * fxFactor,
-        })
-        setLiveSmaValue(liveSma)
+  // 8. Live 1-Second Binance WebSocket Incremental Updates (exact fxFactor scaling, zero React re-renders)
+  const applyLiveTick = useCallback(
+    (tick: BinanceLiveTick) => {
+      if (isReplayActive || candles.length === 0) return
+      if (
+        tick.symbol.toUpperCase() !== symbol.toUpperCase() ||
+        tick.interval !== interval
+      ) {
+        return
       }
-    }
-  }, [liveTick, isReplayActive, symbol, interval, chartMode, fxFactor, candles, showTrendLine])
+      const primarySeries = primarySeriesRef.current
+      if (!primarySeries) return
+
+      // Guard: never send out-of-order timestamps to Lightweight Charts v5
+      if (tick.time < lastLoadedBarTimeRef.current) return
+
+      const convOpen = tick.open * fxFactor
+      const convHigh = tick.high * fxFactor
+      const convLow = tick.low * fxFactor
+      const convClose = tick.close * fxFactor
+
+      if (chartMode === 'line') {
+        const lastBar = candles[candles.length - 1]
+        const prevBarClose =
+          tick.time === lastBar.time && candles.length >= 2
+            ? candles[candles.length - 2].close
+            : lastBar.close
+        const isUp = tick.close >= prevBarClose
+        ;(primarySeries as ISeriesApi<'Area'>).update({
+          time: tick.time as UTCTimestamp,
+          value: convClose,
+          lineColor: isUp ? '#10B981' : '#F43F5E',
+          topColor: isUp ? 'rgba(16, 185, 129, 0.22)' : 'rgba(244, 63, 94, 0.22)',
+          bottomColor: isUp ? 'rgba(16, 185, 129, 0.00)' : 'rgba(244, 63, 94, 0.00)',
+        })
+      } else {
+        ;(primarySeries as ISeriesApi<'Candlestick'>).update({
+          time: tick.time as UTCTimestamp,
+          open: convOpen,
+          high: convHigh,
+          low: convLow,
+          close: convClose,
+        })
+        volumeSeriesRef.current?.update({
+          time: tick.time as UTCTimestamp,
+          value: tick.volume,
+          color:
+            tick.close < tick.open
+              ? 'rgba(244, 63, 94, 0.32)'
+              : 'rgba(16, 185, 129, 0.32)',
+        })
+      }
+
+      lastLoadedBarTimeRef.current = tick.time
+
+      // Keep HUD hover map synced with live OHLC
+      const existing = candleMapRef.current.get(tick.time) ?? candles[candles.length - 1]
+      if (existing) {
+        const pct =
+          tick.open > 0 ? ((tick.close - tick.open) / tick.open) * 100 : 0
+        candleMapRef.current.set(tick.time, {
+          ...existing,
+          time: tick.time,
+          open: tick.open,
+          high: tick.high,
+          low: tick.low,
+          close: tick.close,
+          volume: tick.volume,
+          pctChange: Number(pct.toFixed(2)),
+          direction:
+            tick.close > tick.open
+              ? 'bullish'
+              : tick.close < tick.open
+                ? 'bearish'
+                : 'neutral',
+        })
+      }
+
+      // Keep final SMA-20 point synced cleanly on live ticks
+      if (showTrendLine && smaSeriesRef.current && candles.length >= 20) {
+        const lastLoaded = candles[candles.length - 1]
+        const prior19 =
+          tick.time === lastLoaded.time
+            ? candles.slice(-20, -1)
+            : candles.slice(-19)
+        if (prior19.length === 19) {
+          let sum = tick.close
+          for (const bar of prior19) sum += bar.close
+          const liveSma = sum / 20
+          smaMapRef.current.set(tick.time, liveSma)
+          smaSeriesRef.current.update({
+            time: tick.time as UTCTimestamp,
+            value: liveSma * fxFactor,
+          })
+          setLiveSmaValue(liveSma)
+        }
+      }
+    },
+    [isReplayActive, symbol, interval, chartMode, fxFactor, candles, showTrendLine],
+  )
+
+  useEffect(() => {
+    if (!subscribeLiveTick || isReplayActive) return
+    return subscribeLiveTick(applyLiveTick)
+  }, [subscribeLiveTick, isReplayActive, applyLiveTick])
+
+  useEffect(() => {
+    if (!liveTick) return
+    applyLiveTick(liveTick)
+  }, [liveTick, applyLiveTick])
 
   // 9. Reset Dip Ruler anchors when exiting ruler mode or switching asset/timeframe/style
   useEffect(() => {
@@ -1374,4 +1389,4 @@ export function CandleChart({
       />
     </div>
   )
-}
+})

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AssetType, IntervalKey } from '../types'
 
 export interface BinanceLiveTick {
@@ -15,17 +15,25 @@ export interface BinanceLiveTick {
   receivedAt: number
 }
 
+export type LiveTickListener = (tick: BinanceLiveTick) => void
+export type LiveTickSubscribe = (listener: LiveTickListener) => () => void
+
 interface UseBinanceLiveStreamParams {
   symbol: string | null | undefined
   assetType: AssetType | string | null | undefined
   interval: IntervalKey
   enabled: boolean
+  /** Emit throttled React state ticks (e.g., for Play Money tab) at most every throttleMs. */
+  emitThrottled?: boolean
+  throttleMs?: number
 }
 
 interface UseBinanceLiveStreamResult {
   isLive: boolean
-  latestTick: BinanceLiveTick | null
-  tickFlash: 'up' | 'down' | null
+  /** Zero-re-render pub-sub emitter for LivePriceReadout & CandleChart canvas updates. */
+  subscribe: LiveTickSubscribe
+  /** Throttled tick (updates at most once every 2.5s or >=0.25% move when emitThrottled=true). */
+  throttledTick: BinanceLiveTick | null
 }
 
 const VALID_BINANCE_INTERVALS: Record<IntervalKey, string> = {
@@ -63,22 +71,50 @@ export function useBinanceLiveStream({
   assetType,
   interval,
   enabled,
+  emitThrottled = false,
+  throttleMs = 2500,
 }: UseBinanceLiveStreamParams): UseBinanceLiveStreamResult {
   const [isLive, setIsLive] = useState(false)
-  const [latestTick, setLatestTick] = useState<BinanceLiveTick | null>(null)
-  const [tickFlash, setTickFlash] = useState<'up' | 'down' | null>(null)
+  const [throttledTick, setThrottledTick] = useState<BinanceLiveTick | null>(null)
 
-  const prevCloseRef = useRef<number | null>(null)
-  const flashTimerRef = useRef<number | null>(null)
+  const listenersRef = useRef<Set<LiveTickListener>>(new Set())
+  const latestTickRef = useRef<BinanceLiveTick | null>(null)
+  const emitThrottledRef = useRef<boolean>(emitThrottled)
+  emitThrottledRef.current = emitThrottled
+  const throttleMsRef = useRef<number>(throttleMs)
+  throttleMsRef.current = throttleMs
+  const lastThrottledAtRef = useRef<number>(0)
+  const lastThrottledCloseRef = useRef<number | null>(null)
+
+  const subscribe = useCallback<LiveTickSubscribe>((listener) => {
+    listenersRef.current.add(listener)
+    // Immediately hydrate late subscribers with the freshest tick if available
+    if (latestTickRef.current) {
+      listener(latestTickRef.current)
+    }
+    return () => {
+      listenersRef.current.delete(listener)
+    }
+  }, [])
+
+  // When user switches into Play Money tab while stream is active, hydrate immediately once
+  useEffect(() => {
+    if (emitThrottled && latestTickRef.current) {
+      setThrottledTick(latestTickRef.current)
+      lastThrottledAtRef.current = Date.now()
+      lastThrottledCloseRef.current = latestTickRef.current.close
+    }
+  }, [emitThrottled])
 
   const streamSym = enabled ? resolveBinanceStreamSymbol(symbol, assetType) : null
   const binanceInterval = VALID_BINANCE_INTERVALS[interval] ?? '1d'
 
   useEffect(() => {
     setIsLive(false)
-    setLatestTick(null)
-    setTickFlash(null)
-    prevCloseRef.current = null
+    setThrottledTick(null)
+    latestTickRef.current = null
+    lastThrottledAtRef.current = 0
+    lastThrottledCloseRef.current = null
 
     if (!enabled || !streamSym || !symbol) {
       return
@@ -165,21 +201,8 @@ export function useBinanceLiveStream({
             return
           }
 
-          const prevClose = prevCloseRef.current
-          if (prevClose !== null && close !== prevClose) {
-            const dir: 'up' | 'down' = close > prevClose ? 'up' : 'down'
-            setTickFlash(dir)
-            if (flashTimerRef.current !== null) {
-              window.clearTimeout(flashTimerRef.current)
-            }
-            flashTimerRef.current = window.setTimeout(() => {
-              setTickFlash(null)
-              flashTimerRef.current = null
-            }, 350)
-          }
-          prevCloseRef.current = close
-
-          setLatestTick({
+          const nowMs = Date.now()
+          const tick: BinanceLiveTick = {
             symbol,
             streamSymbol: streamSym.toUpperCase(),
             interval,
@@ -190,8 +213,28 @@ export function useBinanceLiveStream({
             close,
             volume: Number.isFinite(volume) ? volume : 0,
             isClosed: Boolean(k.x),
-            receivedAt: Date.now(),
-          })
+            receivedAt: nowMs,
+          }
+
+          latestTickRef.current = tick
+
+          // Notify focused direct subscribers (LivePriceReadout + CandleChart) without re-rendering App
+          for (const listener of listenersRef.current) {
+            listener(tick)
+          }
+
+          // Optional throttled state update for secondary consumers (Play Money holdings)
+          if (emitThrottledRef.current) {
+            const elapsed = nowMs - lastThrottledAtRef.current
+            const prevClose = lastThrottledCloseRef.current
+            const pctMove =
+              prevClose && prevClose > 0 ? Math.abs(close - prevClose) / prevClose : 1
+            if (elapsed >= throttleMsRef.current || pctMove >= 0.0025) {
+              lastThrottledAtRef.current = nowMs
+              lastThrottledCloseRef.current = close
+              setThrottledTick(tick)
+            }
+          }
         } catch {
           // ignore malformed messages silently
         }
@@ -224,15 +267,11 @@ export function useBinanceLiveStream({
       disposed = true
       cleanupSocket(activeSocket)
       activeSocket = null
-      if (flashTimerRef.current !== null) {
-        window.clearTimeout(flashTimerRef.current)
-        flashTimerRef.current = null
-      }
+      latestTickRef.current = null
       setIsLive(false)
-      setLatestTick(null)
-      setTickFlash(null)
+      setThrottledTick(null)
     }
   }, [enabled, streamSym, symbol, binanceInterval, interval])
 
-  return { isLive, latestTick, tickFlash }
+  return { isLive, subscribe, throttledTick }
 }

@@ -17,7 +17,9 @@ from typing import Any
 DB_PATH = Path(__file__).resolve().parent / "profiles.db"
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
-PBKDF2_ITERATIONS = 200_000
+PBKDF2_ITERATIONS = 600_000
+LEGACY_PBKDF2_ITERATIONS = 200_000
+HASH_SCHEME = "pbkdf2_sha256"
 SESSION_DAYS = 30
 MAX_PASSWORD_LEN = 128
 
@@ -207,24 +209,49 @@ def _validate_password(password: str) -> None:
         raise ProfileError("Password is too long (max 128 characters).", status_code=400)
 
 
-def _hash_password(password: str, salt_bytes: bytes | None = None) -> tuple[str, str]:
+def _hash_password(
+    password: str,
+    salt_bytes: bytes | None = None,
+    iterations: int = PBKDF2_ITERATIONS,
+) -> tuple[str, str]:
     salt = salt_bytes if salt_bytes is not None else secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
         salt,
-        PBKDF2_ITERATIONS,
+        iterations,
     )
-    return digest.hex(), salt.hex()
+    return f"{HASH_SCHEME}${iterations}${digest.hex()}", salt.hex()
 
 
-def _verify_password(password: str, expected_hash_hex: str, salt_hex: str) -> bool:
+def _parse_stored_hash(stored_hash: str) -> tuple[int, str, bool]:
+    """Return (iterations, expected_hex, needs_upgrade) supporting both versioned & legacy hashes."""
+    if isinstance(stored_hash, str) and stored_hash.startswith(f"{HASH_SCHEME}$"):
+        parts = stored_hash.split("$", 2)
+        if len(parts) == 3 and parts[1].isdigit() and parts[2]:
+            iters = int(parts[1])
+            return iters, parts[2], iters < PBKDF2_ITERATIONS
+    return LEGACY_PBKDF2_ITERATIONS, stored_hash, True
+
+
+def _verify_password(
+    password: str,
+    stored_hash: str,
+    salt_hex: str,
+) -> tuple[bool, bool]:
+    """Verify password and return (is_valid, needs_rehash_upgrade)."""
     try:
         salt = bytes.fromhex(salt_hex)
     except ValueError:
-        return False
-    computed_hex, _ = _hash_password(password, salt)
-    return hmac.compare_digest(computed_hex, expected_hash_hex)
+        return False, False
+    iters, expected_hex, needs_upgrade = _parse_stored_hash(stored_hash)
+    computed_hex = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        iters,
+    ).hex()
+    return hmac.compare_digest(computed_hex, expected_hex), needs_upgrade
 
 
 def _safe_json_loads(raw: str, fallback: Any) -> Any:
@@ -409,9 +436,14 @@ def login_user(
             (cleaned,),
         ).fetchone()
 
-        if user_row is None or not _verify_password(
-            password, user_row["password_hash"], user_row["password_salt"]
-        ):
+        is_valid = False
+        needs_upgrade = False
+        if user_row is not None:
+            is_valid, needs_upgrade = _verify_password(
+                password, user_row["password_hash"], user_row["password_salt"]
+            )
+
+        if user_row is None or not is_valid:
             _record_attempt(conn, user_bucket)
             _record_attempt(conn, ip_bucket)
             conn.commit()
@@ -419,6 +451,19 @@ def login_user(
 
         _clear_bucket(conn, user_bucket)
         user_id = int(user_row["id"])
+
+        # Transparently upgrade legacy 200k-iteration hashes to 600k iterations on valid login
+        if needs_upgrade:
+            upgraded_hash, upgraded_salt = _hash_password(password)
+            conn.execute(
+                """
+                UPDATE users
+                SET password_hash = ?, password_salt = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (upgraded_hash, upgraded_salt, _utc_iso(), user_id),
+            )
+
         token = _issue_session(conn, user_id)
         data_row = conn.execute(
             "SELECT * FROM profile_data WHERE user_id = ?",
@@ -546,9 +591,10 @@ def change_password(token: str, current_password: str, new_password: str) -> dic
         sec_bucket = f"acct_sec:{user_id}"
         _check_rate_limit(conn, sec_bucket, ACCT_SEC_MAX, ACCT_SEC_WINDOW_SEC)
 
-        if not _verify_password(
+        valid_pw, _ = _verify_password(
             current_password, sess["password_hash"], sess["password_salt"]
-        ):
+        )
+        if not valid_pw:
             _record_attempt(conn, sec_bucket)
             conn.commit()
             raise ProfileError("Current password is incorrect.", status_code=401)
@@ -584,7 +630,10 @@ def delete_user_account(token: str, password: str) -> dict[str, Any]:
         sec_bucket = f"acct_sec:{user_id}"
         _check_rate_limit(conn, sec_bucket, ACCT_SEC_MAX, ACCT_SEC_WINDOW_SEC)
 
-        if not _verify_password(password, sess["password_hash"], sess["password_salt"]):
+        valid_pw, _ = _verify_password(
+            password, sess["password_hash"], sess["password_salt"]
+        )
+        if not valid_pw:
             _record_attempt(conn, sec_bucket)
             conn.commit()
             raise ProfileError("Incorrect password — profile was not deleted.", status_code=401)

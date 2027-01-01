@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   BookOpen,
@@ -182,7 +182,7 @@ function CurrencySelector() {
   )
 }
 
-export function TopHeader({
+export const TopHeader = memo(function TopHeader({
   viewMode,
   activeDisplaySymbol,
   loading,
@@ -548,4 +548,4 @@ export function TopHeader({
       </div>
     </header>
   )
-}
+})

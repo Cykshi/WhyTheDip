@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import {
   Activity,
   Calendar,
@@ -117,7 +117,7 @@ function HealthCard({
   )
 }
 
-export function CompanyDossier({
+export const CompanyDossier = memo(function CompanyDossier({
   symbol,
   dossier,
   loading,
@@ -382,4 +382,4 @@ export function CompanyDossier({
       )}
     </section>
   )
-}
+})
