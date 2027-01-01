@@ -36,6 +36,12 @@ from market_data import (
     pretty_dex,
     pretty_network,
 )
+from market_provider import (
+    CIRCUIT_BREAKERS,
+    apply_india_30d_lag,
+    fetch_candles_reliable,
+    run_yfinance_bounded,
+)
 
 HOME_US_STOCKS: list[tuple[str, str]] = [
     ("NVDA", "NVIDIA Corp."),
@@ -211,6 +217,67 @@ def _extract_ticker_subdf(batch_df: pd.DataFrame, ticker: str, total_tickers: in
     return pd.DataFrame()
 
 
+def _compute_card_stats_from_bars(
+    bars: list[dict[str, Any]],
+    *,
+    symbol: str,
+    display_symbol: str,
+    name: str,
+    asset_type: str,
+    currency: str,
+    apply_sebi_lag: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Compute card metrics from validated OHLCV bars (used when falling back to market_provider)."""
+    filtered = apply_india_30d_lag(bars, symbol) if apply_sebi_lag else list(bars)
+    if not filtered:
+        return None
+    closes = [float(b["close"]) for b in filtered if float(b.get("close", 0)) > 0]
+    volumes = [max(0.0, float(b.get("volume", 0.0))) for b in filtered]
+    if not closes:
+        return None
+
+    latest_close = closes[-1]
+    prev_close = closes[-2] if len(closes) >= 2 else latest_close
+    change_pct = ((latest_close - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+    returns = [
+        (closes[i] - closes[i - 1]) / closes[i - 1] * 100.0
+        for i in range(1, len(closes))
+        if closes[i - 1] > 0
+    ]
+    if len(returns) >= 6:
+        prior_returns = returns[max(0, len(returns) - 21) : -1]
+        mean_r = sum(prior_returns) / len(prior_returns)
+        var_r = sum((r - mean_r) ** 2 for r in prior_returns) / len(prior_returns)
+        std_r = math.sqrt(var_r)
+        z_score = ((returns[-1] - mean_r) / std_r) if std_r > 1e-9 else 0.0
+    else:
+        z_score = 0.0
+
+    latest_vol = volumes[-1] if volumes else 0.0
+    prior_vols = [v for v in volumes[max(0, len(volumes) - 21) : -1] if v > 0]
+    avg_vol = (sum(prior_vols) / len(prior_vols)) if prior_vols else latest_vol
+    volume_ratio = (latest_vol / avg_vol) if (avg_vol > 0 and latest_vol > 0) else 1.0
+    is_anomaly = bool(abs(z_score) >= 2.0 or volume_ratio >= 2.0)
+
+    return {
+        "symbol": symbol,
+        "displaySymbol": display_symbol,
+        "name": name,
+        "assetType": asset_type,
+        "currency": currency,
+        "price": round(latest_close, 6),
+        "changePct": round(change_pct, 2),
+        "sparkline": [round(v, 4) for v in closes[-14:]],
+        "zScore": round(z_score, 2),
+        "volumeRatio": round(volume_ratio, 2),
+        "isAnomaly": is_anomaly,
+        "isLagged": apply_sebi_lag,
+        "isDelayed30d": apply_sebi_lag,
+        "asOfDate": _utc_date_str(int(filtered[-1]["time"])),
+    }
+
+
 def _fetch_batched_equities(
     items: list[tuple[str, str]],
     *,
@@ -222,15 +289,29 @@ def _fetch_batched_equities(
     if not items:
         return []
     tickers = [sym for sym, _ in items]
-    batch_df = yf.download(
-        tickers=tickers,
-        period=period,
-        interval="1d",
-        group_by="ticker",
-        auto_adjust=False,
-        progress=False,
-        threads=True,
-    )
+    yf_breaker = CIRCUIT_BREAKERS.get("yfinance")
+    batch_df = pd.DataFrame()
+    if yf_breaker.allow_request():
+        try:
+            batch_df = run_yfinance_bounded(
+                lambda: yf.download(
+                    tickers=tickers,
+                    period=period,
+                    interval="1d",
+                    group_by="ticker",
+                    auto_adjust=False,
+                    progress=False,
+                    threads=True,
+                ),
+                timeout_sec=12.0,
+            )
+            if batch_df is not None and not batch_df.empty:
+                yf_breaker.record_success()
+            else:
+                yf_breaker.record_failure("empty batch download")
+        except Exception as exc:
+            yf_breaker.record_failure(str(exc))
+            batch_df = pd.DataFrame()
 
     cards: list[dict[str, Any]] = []
     for sym, name in items:
@@ -244,6 +325,21 @@ def _fetch_batched_equities(
             currency=currency,
             apply_sebi_lag=apply_sebi_lag,
         )
+        if not card:
+            # Fallback to reliable per-symbol provider waterfall (Yahoo v8 / optional keyed)
+            try:
+                res = fetch_candles_reliable(sym, "1d")
+                card = _compute_card_stats_from_bars(
+                    res["candles"],
+                    symbol=sym,
+                    display_symbol=sym,
+                    name=name,
+                    asset_type=asset_type,
+                    currency=currency,
+                    apply_sebi_lag=apply_sebi_lag,
+                )
+            except Exception:
+                card = None
         if card:
             cards.append(card)
     return cards
@@ -280,10 +376,17 @@ def _fetch_home_crypto() -> list[dict[str, Any]]:
     symbols = [sym for sym, _, _ in HOME_CRYPTO]
     ticker_map: dict[str, dict[str, Any]] = {}
 
-    # 1. Single batched 24h ticker call
+    # 1. Single batched 24h ticker call (circuit-breaker protected across Binance mirrors)
     symbols_param = json.dumps(symbols, separators=(",", ":"))
+    mirror_pairs = (
+        ("binance_vision", BINANCE_TICKER_24HR_ENDPOINTS[0]),
+        ("binance_com", BINANCE_TICKER_24HR_ENDPOINTS[1]),
+    )
     with httpx.Client(timeout=8.0, headers={"User-Agent": "WhyTheDip/3.1"}) as client:
-        for url in BINANCE_TICKER_24HR_ENDPOINTS:
+        for provider_name, url in mirror_pairs:
+            br = CIRCUIT_BREAKERS.get(provider_name)
+            if not br.allow_request():
+                continue
             try:
                 resp = client.get(url, params={"symbols": symbols_param})
                 if resp.status_code == 200:
@@ -293,8 +396,11 @@ def _fetch_home_crypto() -> list[dict[str, Any]]:
                             s = str(row.get("symbol") or "").upper()
                             if s:
                                 ticker_map[s] = row
+                        br.record_success()
                         break
-            except Exception:
+                br.record_failure(f"HTTP {resp.status_code}")
+            except Exception as exc:
+                br.record_failure(str(exc))
                 continue
 
     # 2. Lightweight 14–30d daily sparkline & Z-score fetch concurrently (reusing SQLite cache)
@@ -393,46 +499,56 @@ def _build_dex_sparkline_from_changes(price: float, price_change: dict[str, Any]
 
 def _fetch_trending_dex() -> list[dict[str, Any]]:
     """Fetch top 6 liquid trending on-chain pools via DexScreener ONLY (ZERO GeckoTerminal calls)."""
-    with httpx.Client(timeout=15.0, headers=DEXSCREENER_HEADERS) as client:
-        boosts_resp = client.get("https://api.dexscreener.com/token-boosts/top/v1")
-        if boosts_resp.status_code != 200:
-            return []
-        boosts = boosts_resp.json()
-        if not isinstance(boosts, list):
-            return []
+    ds_breaker = CIRCUIT_BREAKERS.get("dexscreener")
+    if not ds_breaker.allow_request():
+        return []
+    try:
+        with httpx.Client(timeout=12.0, headers=DEXSCREENER_HEADERS) as client:
+            boosts_resp = client.get("https://api.dexscreener.com/token-boosts/top/v1")
+            if boosts_resp.status_code != 200:
+                ds_breaker.record_failure(f"HTTP {boosts_resp.status_code}")
+                return []
+            boosts = boosts_resp.json()
+            if not isinstance(boosts, list):
+                ds_breaker.record_failure("invalid boosts json")
+                return []
 
-        # Group unique (chainId, tokenAddress) entries by chainId
-        by_chain: dict[str, list[str]] = {}
-        seen_pairs: set[tuple[str, str]] = set()
-        for entry in boosts:
-            if not isinstance(entry, dict):
-                continue
-            chain_id = str(entry.get("chainId") or "").strip().lower()
-            token_addr = str(entry.get("tokenAddress") or "").strip()
-            if not chain_id or not token_addr or chain_id not in DEXSCREENER_TO_GECKO_CHAIN:
-                continue
-            key = (chain_id, token_addr)
-            if key in seen_pairs:
-                continue
-            seen_pairs.add(key)
-            bucket = by_chain.setdefault(chain_id, [])
-            if len(bucket) < 20:
-                bucket.append(token_addr)
+            # Group unique (chainId, tokenAddress) entries by chainId
+            by_chain: dict[str, list[str]] = {}
+            seen_pairs: set[tuple[str, str]] = set()
+            for entry in boosts:
+                if not isinstance(entry, dict):
+                    continue
+                chain_id = str(entry.get("chainId") or "").strip().lower()
+                token_addr = str(entry.get("tokenAddress") or "").strip()
+                if not chain_id or not token_addr or chain_id not in DEXSCREENER_TO_GECKO_CHAIN:
+                    continue
+                key = (chain_id, token_addr)
+                if key in seen_pairs:
+                    continue
+                seen_pairs.add(key)
+                bucket = by_chain.setdefault(chain_id, [])
+                if len(bucket) < 20:
+                    bucket.append(token_addr)
 
-        # Hydrate top 4 chains in batch via /tokens/v1/{chainId}/{addresses}
-        top_chains = sorted(by_chain.items(), key=lambda kv: len(kv[1]), reverse=True)[:4]
-        hydrated_pairs: list[dict[str, Any]] = []
-        for chain_id, addrs in top_chains:
-            try:
-                resp = client.get(
-                    f"https://api.dexscreener.com/tokens/v1/{chain_id}/{','.join(addrs)}"
-                )
-                if resp.status_code == 200:
-                    rows = resp.json()
-                    if isinstance(rows, list):
-                        hydrated_pairs.extend(rows)
-            except Exception:
-                continue
+            # Hydrate top 4 chains in batch via /tokens/v1/{chainId}/{addresses}
+            top_chains = sorted(by_chain.items(), key=lambda kv: len(kv[1]), reverse=True)[:4]
+            hydrated_pairs: list[dict[str, Any]] = []
+            for chain_id, addrs in top_chains:
+                try:
+                    resp = client.get(
+                        f"https://api.dexscreener.com/tokens/v1/{chain_id}/{','.join(addrs)}"
+                    )
+                    if resp.status_code == 200:
+                        rows = resp.json()
+                        if isinstance(rows, list):
+                            hydrated_pairs.extend(rows)
+                except Exception:
+                    continue
+        ds_breaker.record_success()
+    except Exception as exc:
+        ds_breaker.record_failure(str(exc))
+        return []
 
     # Filter out low-liquidity / zero-volume junk, deduplicate by base token, rank by 24h volume
     candidates: list[tuple[float, dict[str, Any]]] = []
@@ -576,17 +692,31 @@ def _build_dip_spotlight(
 
 
 def _fetch_all_home_equities() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Fetch US and India equities in ONE unified yf.download batch to avoid crumb/DNS thread contention."""
+    """Fetch US and India equities in ONE bounded yf.download batch with circuit-breaker + Yahoo v8 fallback."""
     all_tickers = [sym for sym, _ in HOME_US_STOCKS] + [sym for sym, _ in HOME_IN_STOCKS]
-    batch_df = yf.download(
-        tickers=all_tickers,
-        period="3mo",
-        interval="1d",
-        group_by="ticker",
-        auto_adjust=False,
-        progress=False,
-        threads=True,
-    )
+    yf_breaker = CIRCUIT_BREAKERS.get("yfinance")
+    batch_df = pd.DataFrame()
+    if yf_breaker.allow_request():
+        try:
+            batch_df = run_yfinance_bounded(
+                lambda: yf.download(
+                    tickers=all_tickers,
+                    period="3mo",
+                    interval="1d",
+                    group_by="ticker",
+                    auto_adjust=False,
+                    progress=False,
+                    threads=True,
+                ),
+                timeout_sec=14.0,
+            )
+            if batch_df is not None and not batch_df.empty:
+                yf_breaker.record_success()
+            else:
+                yf_breaker.record_failure("empty home equity batch")
+        except Exception as exc:
+            yf_breaker.record_failure(str(exc))
+            batch_df = pd.DataFrame()
 
     us_cards: list[dict[str, Any]] = []
     for sym, name in HOME_US_STOCKS:
@@ -600,6 +730,20 @@ def _fetch_all_home_equities() -> tuple[list[dict[str, Any]], list[dict[str, Any
             currency="$",
             apply_sebi_lag=False,
         )
+        if not card:
+            try:
+                res = fetch_candles_reliable(sym, "1d")
+                card = _compute_card_stats_from_bars(
+                    res["candles"],
+                    symbol=sym,
+                    display_symbol=sym,
+                    name=name,
+                    asset_type="US",
+                    currency="$",
+                    apply_sebi_lag=False,
+                )
+            except Exception:
+                card = None
         if card:
             us_cards.append(card)
 
@@ -615,6 +759,20 @@ def _fetch_all_home_equities() -> tuple[list[dict[str, Any]], list[dict[str, Any
             currency="₹",
             apply_sebi_lag=True,
         )
+        if not card:
+            try:
+                res = fetch_candles_reliable(sym, "1d")
+                card = _compute_card_stats_from_bars(
+                    res["candles"],
+                    symbol=sym,
+                    display_symbol=sym,
+                    name=name,
+                    asset_type="IN",
+                    currency="₹",
+                    apply_sebi_lag=True,
+                )
+            except Exception:
+                card = None
         if card:
             in_cards.append(card)
 

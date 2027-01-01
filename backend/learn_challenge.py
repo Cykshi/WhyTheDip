@@ -17,9 +17,9 @@ from typing import Any, Optional
 from cache import get_cached, set_cached
 from market_data import (
     SEBI_LAG_DAYS,
-    fetch_candles,
     is_indian_equity,
 )
+from market_provider import apply_india_30d_lag, fetch_candles_reliable
 
 BEFORE_BARS = 40
 AFTER_BARS = 10
@@ -70,7 +70,7 @@ def _load_daily_series_for_challenge(symbol: str) -> Optional[dict[str, Any]]:
             return payload
 
     try:
-        fetched = fetch_candles(symbol, "1d")
+        fetched = fetch_candles_reliable(symbol, "1d")
         candles = fetched.get("candles") or []
         if not candles:
             return None
@@ -281,11 +281,8 @@ def generate_learn_challenge(
         raw_candles = series.get("candles") or []
         is_india = m_key == "india" or is_indian_equity(sym)
 
-        # Belt-and-suspenders SEBI 30-day lag compliance for Indian (.NS / .BO) stocks
-        if is_india:
-            bars = [b for b in raw_candles if int(b["time"]) <= cutoff_ts_india]
-        else:
-            bars = list(raw_candles)
+        # Central SEBI 30-day lag compliance for Indian (.NS / .BO) stocks
+        bars = apply_india_30d_lag(raw_candles, sym) if is_india else list(raw_candles)
 
         if len(bars) < MIN_BARS_REQUIRED:
             continue

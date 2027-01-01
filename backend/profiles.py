@@ -14,7 +14,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-DB_PATH = Path(__file__).resolve().parent / "profiles.db"
+from db_config import (
+    PROFILES_DB_PATH,
+    get_database_url,
+    get_db_mode,
+    migrate_legacy_profiles_db_once,
+    open_sqlite,
+)
+
+# SQLite path safely outside OneDrive sync (managed Postgres can swap in via DATABASE_URL)
+DB_PATH: Path = PROFILES_DB_PATH
+DATABASE_URL_HOOK: str = get_database_url()
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
 PBKDF2_ITERATIONS = 600_000
@@ -58,16 +68,16 @@ def _utc_iso(dt: datetime | None = None) -> str:
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    # Future deploy hook: when DATABASE_URL points to managed Postgres (get_db_mode() == "postgres"),
+    # swap this repository connection layer to psycopg / SQLAlchemy while keeping service signatures identical.
+    _ = get_db_mode()
+    return open_sqlite(DB_PATH, row_factory=sqlite3.Row, timeout=15.0)
 
 
 def init_profiles_db() -> None:
     """Auto-create SQLite tables for optional user profiles, sessions, and synced data."""
+    migrate_legacy_profiles_db_once()
     with _connect() as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (

@@ -17,7 +17,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-DB_PATH = Path(__file__).resolve().parent / "whythedip_cache.db"
+from db_config import CACHE_DB_PATH, open_sqlite
+
+DB_PATH = CACHE_DB_PATH
 
 INTERVAL_TTL_SECONDS: dict[str, int] = {
     "1m": 60,
@@ -29,6 +31,8 @@ INTERVAL_TTL_SECONDS: dict[str, int] = {
     "1d": 21600,  # 6 hours
     "1w": 21600,  # 6 hours
 }
+
+INDIA_DELAYED_DAILY_TTL_SECONDS = 43200  # 12 hours for 30-day-lagged .NS/.BO daily/weekly bars
 
 DEX_INTERVAL_TTL_SECONDS: dict[str, int] = {
     "1m": 120,
@@ -55,11 +59,18 @@ NAMESPACE_TTL_SECONDS: dict[str, int] = {
 }
 
 
-def get_ttl_seconds(interval: str, *, is_dex: bool = False) -> int:
+def get_ttl_seconds(
+    interval: str,
+    *,
+    is_dex: bool = False,
+    is_india: bool = False,
+) -> int:
     """Return TTL in seconds for a normalized candle interval."""
     norm = interval.lower()
     if is_dex:
         return DEX_INTERVAL_TTL_SECONDS.get(norm, 300)
+    if is_india and norm in ("1d", "1w"):
+        return INDIA_DELAYED_DAILY_TTL_SECONDS
     return INTERVAL_TTL_SECONDS.get(norm, 300)
 
 
@@ -69,10 +80,7 @@ def get_namespace_ttl(namespace: str) -> int:
 
 
 def _connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
+    return open_sqlite(DB_PATH, timeout=10.0)
 
 
 _TABLES_INITIALIZED = False
@@ -198,12 +206,14 @@ def get_cached(
 ) -> Optional[tuple[dict[str, Any], float]]:
     """Fetch cached candle payload keyed by (symbol, interval)."""
     norm_interval = interval.strip().lower()
-    is_dex = symbol.strip().upper().startswith("DEX:")
+    upper = symbol.strip().upper()
+    is_dex = upper.startswith("DEX:")
+    is_india = upper.endswith(".NS") or upper.endswith(".BO")
     key = _candle_cache_key(symbol, norm_interval)
     return get_namespace_cached(
         "candles",
         key,
-        ttl_seconds=get_ttl_seconds(norm_interval, is_dex=is_dex),
+        ttl_seconds=get_ttl_seconds(norm_interval, is_dex=is_dex, is_india=is_india),
         allow_stale=allow_stale,
     )
 

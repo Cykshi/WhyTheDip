@@ -26,10 +26,12 @@ from cache import (  # noqa: E402
 )
 from candle_math import compute_what_if, enrich_candles  # noqa: E402
 from catalyst import get_historical_catalyst  # noqa: E402
+from db_config import get_storage_health, log_data_dir_once  # noqa: E402
 from dossier import get_company_dossier  # noqa: E402
 from fx_rates import get_fx_rates  # noqa: E402
 from home_feed import get_batch_quotes, get_home_feed  # noqa: E402
 from learn_challenge import generate_learn_challenge  # noqa: E402
+from market_provider import CIRCUIT_BREAKERS, fetch_candles_reliable  # noqa: E402
 from news_feed import get_news_feed  # noqa: E402
 from profiles import (  # noqa: E402
     ProfileError,
@@ -64,6 +66,7 @@ from market_data import (  # noqa: E402
 async def lifespan(_app: FastAPI):
     init_cache()
     init_profiles_db()
+    log_data_dir_once()
     yield
 
 
@@ -271,11 +274,14 @@ def _load_or_fetch_series(
     """Return enriched candle payload from SQLite TTL cache or fetch live & cache."""
     norm_symbol = normalize_symbol(symbol)
     is_dex = is_dex_symbol(norm_symbol)
+    is_india = is_indian_equity(norm_symbol)
 
     # Range-based fetch (Line Mode: 1H, 4H, 1D, 1W, 1M, 1Y, ALL)
     if range_key is not None and range_key.strip():
         norm_range = normalize_range(range_key)
         ttl = get_ttl_seconds_for_range(norm_range, is_dex=is_dex)
+        if is_india and norm_range in ("1Y", "ALL"):
+            ttl = max(ttl, 43200)
         cache_key = f"{norm_symbol}::RANGE::{norm_range}"
 
         cached = get_namespace_cached("candles", cache_key, ttl_seconds=ttl)
@@ -288,7 +294,7 @@ def _load_or_fetch_series(
             return result, True
 
         try:
-            fetched = fetch_candles_for_range(norm_symbol, norm_range)
+            fetched = fetch_candles_reliable(norm_symbol, interval, range_key=norm_range)
             enriched = enrich_candles(fetched["candles"])
         except DexRateLimitError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -342,11 +348,12 @@ def _load_or_fetch_series(
         result["ttlSeconds"] = get_ttl_seconds(
             result.get("interval", norm_interval),
             is_dex=is_dex,
+            is_india=is_india,
         )
         return result, True
 
     try:
-        fetched = fetch_candles(norm_symbol, norm_interval)
+        fetched = fetch_candles_reliable(norm_symbol, norm_interval)
         enriched = enrich_candles(fetched["candles"])
     except DexRateLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -360,7 +367,11 @@ def _load_or_fetch_series(
             result["staleFallback"] = True
             result["staleReason"] = STALE_CACHE_REASON
             result["fetchedAt"] = _utc_iso_from_ts(fetched_at)
-            result["ttlSeconds"] = get_ttl_seconds(norm_interval, is_dex=is_dex)
+            result["ttlSeconds"] = get_ttl_seconds(
+                norm_interval,
+                is_dex=is_dex,
+                is_india=is_india,
+            )
             return result, True
         raise HTTPException(
             status_code=503,
@@ -386,6 +397,7 @@ def _load_or_fetch_series(
     result["ttlSeconds"] = get_ttl_seconds(
         fetched["effectiveInterval"],
         is_dex=is_dex,
+        is_india=is_india,
     )
     return result, False
 
@@ -401,6 +413,17 @@ def health() -> dict[str, Any]:
         "milestone": "v3.0",
         "intervals": list(VALID_INTERVALS),
         "ranges": list(VALID_RANGES),
+    }
+
+
+@app.get("/api/health/deps")
+def health_deps() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "timestamp": _utc_iso_from_ts(),
+        "indiaLagDays": SEBI_LAG_DAYS,
+        "storage": get_storage_health(),
+        "providers": CIRCUIT_BREAKERS.snapshot(),
     }
 
 

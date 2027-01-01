@@ -14,13 +14,16 @@ Explains *what actually happened on a specific clicked candle date* using:
 
 from __future__ import annotations
 
+import html
+import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 import pandas as pd
@@ -37,11 +40,12 @@ from cache import (
 from market_data import (
     SEBI_LAG_DAYS,
     detect_symbol_meta,
-    fetch_candles,
-    is_crypto_symbol,
-    is_dex_symbol,
     is_indian_equity,
     normalize_symbol,
+)
+from market_provider import (
+    CIRCUIT_BREAKERS,
+    fetch_candles_reliable,
 )
 
 USER_AGENT = (
@@ -195,6 +199,297 @@ def _title_mentions_asset(title: str, keywords: list[str]) -> bool:
     return False
 
 
+DEGRADED_NEWS_CACHE_TTL_SEC = 180  # 3 minutes short TTL when all news providers degrade
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_headline_text(raw: str) -> str:
+    """Strip HTML tags and unescape HTML entities cleanly from RSS/API titles."""
+    if not raw:
+        return ""
+    stripped = HTML_TAG_RE.sub(" ", raw)
+    unescaped = html.unescape(stripped)
+    return re.sub(r"\s+", " ", unescaped).strip()
+
+
+def _is_safe_http_url(url: str) -> bool:
+    """Accept only valid http:// or https:// URLs (prevents javascript: or malformed links)."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def _fetch_optional_gnews(
+    *,
+    query: str,
+    start_date: date,
+    end_date: date,
+    target_date: date,
+    is_indian: bool,
+    max_allowed_date: date,
+    relevance_keywords: list[str],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Optional GNews API provider (strictly skipped unless GNEWS_API_KEY is set)."""
+    api_key = os.getenv("GNEWS_API_KEY", "").strip()
+    if not api_key:
+        return "skipped", []
+    breaker = CIRCUIT_BREAKERS.get("gnews")
+    if not breaker.allow_request():
+        return "degraded", []
+    try:
+        with httpx.Client(timeout=5.0, headers={"User-Agent": USER_AGENT}) as client:
+            resp = client.get(
+                "https://gnews.io/api/v4/search",
+                params={
+                    "q": query,
+                    "from": f"{start_date.isoformat()}T00:00:00Z",
+                    "to": f"{end_date.isoformat()}T23:59:59Z",
+                    "lang": "en",
+                    "max": 8,
+                    "apikey": api_key,
+                },
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"gnews HTTP {resp.status_code}")
+            body = resp.json()
+            items: list[dict[str, Any]] = []
+            for art in body.get("articles") or []:
+                title = _clean_headline_text(str(art.get("title") or ""))
+                link = str(art.get("url") or "").strip()
+                pub_raw = str(art.get("publishedAt") or "").strip()
+                src = _clean_headline_text(str((art.get("source") or {}).get("name") or "GNews"))
+                if not title or not _is_safe_http_url(link) or not pub_raw:
+                    continue
+                try:
+                    pub_dt = datetime.fromisoformat(pub_raw.replace("Z", "+00:00")).astimezone(
+                        timezone.utc
+                    )
+                except ValueError:
+                    continue
+                pub_date = pub_dt.date()
+                if abs((pub_date - target_date).days) > 3:
+                    continue
+                if is_indian and pub_date > max_allowed_date:
+                    continue
+                if not _title_mentions_asset(title, relevance_keywords):
+                    continue
+                items.append(
+                    {
+                        "title": title,
+                        "source": src or "GNews",
+                        "publisher": src or "GNews",
+                        "publishedDate": pub_date.isoformat(),
+                        "publishedAt": int(pub_dt.timestamp()),
+                        "url": link,
+                    }
+                )
+        breaker.record_success()
+        return "ok", items
+    except Exception as exc:
+        breaker.record_failure(str(exc))
+        return "degraded", []
+
+
+def _fetch_optional_marketaux(
+    *,
+    symbol: str,
+    start_date: date,
+    end_date: date,
+    target_date: date,
+    is_indian: bool,
+    max_allowed_date: date,
+    relevance_keywords: list[str],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Optional Marketaux API provider (strictly skipped unless MARKETAUX_API_KEY is set)."""
+    api_key = os.getenv("MARKETAUX_API_KEY", "").strip()
+    if not api_key:
+        return "skipped", []
+    breaker = CIRCUIT_BREAKERS.get("marketaux")
+    if not breaker.allow_request():
+        return "degraded", []
+    try:
+        with httpx.Client(timeout=5.0, headers={"User-Agent": USER_AGENT}) as client:
+            resp = client.get(
+                "https://api.marketaux.com/v1/news/all",
+                params={
+                    "symbols": symbol,
+                    "published_after": f"{start_date.isoformat()}T00:00",
+                    "published_before": f"{end_date.isoformat()}T23:59",
+                    "language": "en",
+                    "limit": 6,
+                    "api_token": api_key,
+                },
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"marketaux HTTP {resp.status_code}")
+            body = resp.json()
+            items: list[dict[str, Any]] = []
+            for art in body.get("data") or []:
+                title = _clean_headline_text(str(art.get("title") or ""))
+                link = str(art.get("url") or "").strip()
+                pub_raw = str(art.get("published_at") or "").strip()
+                src = _clean_headline_text(str(art.get("source") or "Marketaux"))
+                if not title or not _is_safe_http_url(link) or not pub_raw:
+                    continue
+                try:
+                    pub_dt = datetime.fromisoformat(pub_raw.replace("Z", "+00:00")).astimezone(
+                        timezone.utc
+                    )
+                except ValueError:
+                    continue
+                pub_date = pub_dt.date()
+                if abs((pub_date - target_date).days) > 3:
+                    continue
+                if is_indian and pub_date > max_allowed_date:
+                    continue
+                if not _title_mentions_asset(title, relevance_keywords):
+                    continue
+                items.append(
+                    {
+                        "title": title,
+                        "source": src or "Marketaux",
+                        "publisher": src or "Marketaux",
+                        "publishedDate": pub_date.isoformat(),
+                        "publishedAt": int(pub_dt.timestamp()),
+                        "url": link,
+                    }
+                )
+        breaker.record_success()
+        return "ok", items
+    except Exception as exc:
+        breaker.record_failure(str(exc))
+        return "degraded", []
+
+
+def _parse_rss_items(
+    xml_text: str,
+    *,
+    target_date: date,
+    is_indian: bool,
+    max_allowed_date: date,
+    relevance_keywords: list[str],
+    default_source: str,
+) -> list[tuple[int, dict[str, Any]]]:
+    root = ET.fromstring(xml_text)
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    for item in root.findall(".//item"):
+        raw_title = _clean_headline_text(item.findtext("title") or "")
+        link = (item.findtext("link") or "").strip()
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        source_el = item.find("source")
+        source_name = _clean_headline_text(source_el.text or "") if source_el is not None else ""
+
+        if not raw_title or not _is_safe_http_url(link) or not pub_raw:
+            continue
+
+        try:
+            pub_dt = parsedate_to_datetime(pub_raw)
+            if pub_dt.tzinfo is None:
+                pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+            else:
+                pub_dt = pub_dt.astimezone(timezone.utc)
+        except Exception:
+            continue
+
+        pub_date = pub_dt.date()
+        day_diff = abs((pub_date - target_date).days)
+        if day_diff > 3:
+            continue
+        if is_indian and pub_date > max_allowed_date:
+            continue
+
+        clean_title = raw_title
+        if source_name and clean_title.endswith(f" - {source_name}"):
+            clean_title = clean_title[: -(len(source_name) + 3)].strip()
+        elif " - " in clean_title and not source_name:
+            parts = clean_title.rsplit(" - ", 1)
+            if 2 <= len(parts[1]) <= 40:
+                clean_title = parts[0].strip()
+                source_name = parts[1].strip()
+
+        if not source_name:
+            source_name = default_source
+
+        if not _title_mentions_asset(clean_title, relevance_keywords):
+            continue
+
+        candidates.append(
+            (
+                day_diff,
+                {
+                    "title": clean_title,
+                    "source": source_name,
+                    "publisher": source_name,
+                    "publishedDate": pub_date.isoformat(),
+                    "publishedAt": int(pub_dt.timestamp()),
+                    "url": link,
+                },
+            )
+        )
+    return candidates
+
+
+def _fetch_secondary_rss_fallback(
+    *,
+    symbol: str,
+    asset_type: str,
+    target_date: date,
+    is_indian: bool,
+    max_allowed_date: date,
+    relevance_keywords: list[str],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Secondary keyless RSS fallback (Yahoo Finance / CNBC / CoinDesk) when Google News degrades."""
+    breaker = CIRCUIT_BREAKERS.get("secondary_rss")
+    if not breaker.allow_request():
+        return "degraded", []
+
+    if asset_type in ("CRYPTO", "DEX"):
+        feeds = [("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/")]
+    else:
+        feeds = [
+            ("Yahoo Finance", f"https://finance.yahoo.com/rss/headline?s={symbol}"),
+            ("CNBC", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258"),
+        ]
+
+    any_ok = False
+    collected: list[tuple[int, dict[str, Any]]] = []
+    with httpx.Client(
+        timeout=4.5,
+        follow_redirects=True,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/xml, text/xml"},
+    ) as client:
+        for default_src, feed_url in feeds:
+            try:
+                resp = client.get(feed_url)
+                if resp.status_code != 200 or not resp.text:
+                    continue
+                any_ok = True
+                collected.extend(
+                    _parse_rss_items(
+                        resp.text,
+                        target_date=target_date,
+                        is_indian=is_indian,
+                        max_allowed_date=max_allowed_date,
+                        relevance_keywords=relevance_keywords,
+                        default_source=default_src,
+                    )
+                )
+            except Exception:
+                continue
+
+    if not any_ok:
+        breaker.record_failure("all secondary RSS feeds failed")
+        return "degraded", []
+
+    breaker.record_success()
+    collected.sort(key=lambda pair: (pair[0], -pair[1]["publishedAt"]))
+    return "ok", [art for _, art in collected]
+
+
 def _fetch_date_exact_google_news(
     *,
     symbol: str,
@@ -203,8 +498,8 @@ def _fetch_date_exact_google_news(
     asset_type: str,
     target_date: date,
     is_indian: bool,
-) -> list[dict[str, Any]]:
-    """Fetch exact-date Google News RSS headlines strictly within target_date ±3 days."""
+) -> tuple[str, list[dict[str, Any]]]:
+    """Fetch exact-date news via resilient waterfall returning (status: 'ok'|'degraded', headlines)."""
     today_utc = datetime.now(timezone.utc).date()
     max_allowed_date = (
         today_utc - timedelta(days=SEBI_LAG_DAYS)
@@ -222,103 +517,103 @@ def _fetch_date_exact_google_news(
 
     query, hl, gl, ceid = _build_news_query(symbol, display_symbol, name, asset_type)
     relevance_keywords = _build_relevance_keywords(symbol, display_symbol, name, asset_type)
-    full_q = f"{query} after:{start_date.isoformat()} before:{before_exclusive.isoformat()}"
-    url = "https://news.google.com/rss/search?" + urlencode(
-        {"q": full_q, "hl": hl, "gl": gl, "ceid": ceid}
+
+    def _dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        deduped: list[dict[str, Any]] = []
+        seen_tokens: list[set[str]] = []
+        for art in items:
+            if _is_near_duplicate(art["title"], seen_tokens):
+                continue
+            seen_tokens.append(_title_tokens(art["title"]))
+            deduped.append(art)
+            if len(deduped) >= 4:
+                break
+        return deduped
+
+    any_provider_ok = False
+
+    # 1. Optional keyed providers (strictly skipped when keys unset)
+    g_status, g_items = _fetch_optional_gnews(
+        query=query,
+        start_date=start_date,
+        end_date=end_date,
+        target_date=target_date,
+        is_indian=is_indian,
+        max_allowed_date=max_allowed_date,
+        relevance_keywords=relevance_keywords,
     )
+    if g_status == "ok":
+        any_provider_ok = True
+        if g_items:
+            return "ok", _dedupe(g_items)
 
-    try:
-        with httpx.Client(
-            timeout=5.5,
-            follow_redirects=True,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/xml, text/xml"},
-        ) as client:
-            resp = client.get(url)
-            if resp.status_code != 200 or not resp.text:
-                return []
-            xml_text = resp.text
-    except Exception:
-        return []
+    m_status, m_items = _fetch_optional_marketaux(
+        symbol=symbol,
+        start_date=start_date,
+        end_date=end_date,
+        target_date=target_date,
+        is_indian=is_indian,
+        max_allowed_date=max_allowed_date,
+        relevance_keywords=relevance_keywords,
+    )
+    if m_status == "ok":
+        any_provider_ok = True
+        if m_items:
+            return "ok", _dedupe(m_items)
 
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return []
-
-    candidates: list[tuple[int, dict[str, Any]]] = []
-    for item in root.findall(".//item"):
-        raw_title = (item.findtext("title") or "").strip()
-        link = (item.findtext("link") or "").strip()
-        pub_raw = (item.findtext("pubDate") or "").strip()
-        source_el = item.find("source")
-        source_name = (source_el.text or "").strip() if source_el is not None else ""
-
-        if not raw_title or not link or not pub_raw:
-            continue
-
-        try:
-            pub_dt = parsedate_to_datetime(pub_raw)
-            if pub_dt.tzinfo is None:
-                pub_dt = pub_dt.replace(tzinfo=timezone.utc)
-            else:
-                pub_dt = pub_dt.astimezone(timezone.utc)
-        except Exception:
-            continue
-
-        pub_date = pub_dt.date()
-
-        # STRICT date verification: never include articles outside ±3 days or past India 30d cutoff
-        day_diff = abs((pub_date - target_date).days)
-        if day_diff > 3:
-            continue
-        if is_indian and pub_date > max_allowed_date:
-            continue
-
-        # Strip redundant " - Publisher" suffix that Google News appends to titles
-        clean_title = raw_title
-        if source_name and clean_title.endswith(f" - {source_name}"):
-            clean_title = clean_title[: -(len(source_name) + 3)].strip()
-        elif " - " in clean_title and not source_name:
-            parts = clean_title.rsplit(" - ", 1)
-            if 2 <= len(parts[1]) <= 40:
-                clean_title = parts[0].strip()
-                source_name = parts[1].strip()
-
-        if not source_name:
-            source_name = "Google News"
-
-        # Ensure headline title actually references this company/coin (avoids off-topic mentions)
-        if not _title_mentions_asset(clean_title, relevance_keywords):
-            continue
-
-        candidates.append(
-            (
-                day_diff,
-                {
-                    "title": clean_title,
-                    "source": source_name,
-                    "publisher": source_name,
-                    "publishedDate": pub_date.isoformat(),
-                    "publishedAt": int(pub_dt.timestamp()),
-                    "url": link,
-                },
-            )
+    # 2. Primary keyless: Google News RSS (circuit-breaker protected)
+    gn_breaker = CIRCUIT_BREAKERS.get("google_news_rss")
+    gn_ok = False
+    if gn_breaker.allow_request():
+        full_q = f"{query} after:{start_date.isoformat()} before:{before_exclusive.isoformat()}"
+        url = "https://news.google.com/rss/search?" + urlencode(
+            {"q": full_q, "hl": hl, "gl": gl, "ceid": ceid}
         )
+        try:
+            with httpx.Client(
+                timeout=5.5,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/rss+xml, application/xml, text/xml",
+                },
+            ) as client:
+                resp = client.get(url)
+                if resp.status_code != 200 or not resp.text:
+                    raise RuntimeError(f"google_news_rss HTTP {resp.status_code}")
+                parsed = _parse_rss_items(
+                    resp.text,
+                    target_date=target_date,
+                    is_indian=is_indian,
+                    max_allowed_date=max_allowed_date,
+                    relevance_keywords=relevance_keywords,
+                    default_source="Google News",
+                )
+            gn_breaker.record_success()
+            gn_ok = True
+            any_provider_ok = True
+            parsed.sort(key=lambda pair: (pair[0], -pair[1]["publishedAt"]))
+            if parsed:
+                return "ok", _dedupe([art for _, art in parsed])
+        except Exception as exc:
+            gn_breaker.record_failure(str(exc))
 
-    # Prefer articles closest to target_date, then newest within same day
-    candidates.sort(key=lambda pair: (pair[0], -pair[1]["publishedAt"]))
+    # 3. Secondary keyless RSS fallback (only needed when Google News failed or was open)
+    if not gn_ok:
+        s_status, s_items = _fetch_secondary_rss_fallback(
+            symbol=symbol,
+            asset_type=asset_type,
+            target_date=target_date,
+            is_indian=is_indian,
+            max_allowed_date=max_allowed_date,
+            relevance_keywords=relevance_keywords,
+        )
+        if s_status == "ok":
+            any_provider_ok = True
+            if s_items:
+                return "ok", _dedupe(s_items)
 
-    deduped: list[dict[str, Any]] = []
-    seen_tokens: list[set[str]] = []
-    for _, art in candidates:
-        if _is_near_duplicate(art["title"], seen_tokens):
-            continue
-        seen_tokens.append(_title_tokens(art["title"]))
-        deduped.append(art)
-        if len(deduped) >= 4:
-            break
-
-    return deduped
+    return ("ok" if any_provider_ok else "degraded"), []
 
 
 def _fetch_corporate_actions_cached(symbol: str, asset_type: str) -> dict[str, Any]:
@@ -499,7 +794,7 @@ def _get_daily_candles_cached(symbol: str) -> list[dict[str, Any]]:
             return payload["candles"]
 
     try:
-        res = fetch_candles(symbol, "1d")
+        res = fetch_candles_reliable(symbol, "1d")
         candles = res["candles"]
         set_cached(
             symbol,
@@ -740,18 +1035,25 @@ def get_historical_catalyst(
         if target_date > max_in_date:
             target_date = max_in_date
 
-    # Cache TTL: 6h if date is within last 3 days, 7 days if older
+    # Cache TTL: 6h if date is within last 3 days, 7 days if older (3m if previously degraded)
     age_days = (today_utc - target_date).days
     ttl_seconds = 21600 if age_days <= 3 else 604800
     cache_key = f"v3::{norm_symbol}::{target_date.isoformat()}"
 
     cached = get_catalyst_cached(cache_key, ttl_seconds=ttl_seconds)
     if cached is not None:
-        payload = dict(cached[0])
-        payload["cached"] = True
-        return payload
+        cached_payload, cached_at = cached
+        effective_ttl = (
+            DEGRADED_NEWS_CACHE_TTL_SEC
+            if cached_payload.get("newsDegraded")
+            else ttl_seconds
+        )
+        if (time.time() - cached_at) <= effective_ttl:
+            payload = dict(cached_payload)
+            payload["cached"] = True
+            return payload
 
-    # Run Google News RSS, Corporate Actions, and Benchmark Lookup concurrently
+    # Run News Waterfall, Corporate Actions, and Benchmark Lookup concurrently
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_news = pool.submit(
             _fetch_date_exact_google_news,
@@ -778,9 +1080,19 @@ def get_historical_catalyst(
             asset_change_pct=change_pct,
         )
 
-        headlines = f_news.result()
+        news_status, headlines = f_news.result()
         event = f_event.result()
         benchmark_ctx = f_bench.result()
+
+    news_degraded = news_status != "ok"
+
+    # Negative-caching protection: if news degraded and a good cached snapshot exists, serve it without overwriting
+    if news_degraded:
+        prev_good = get_catalyst_cached(cache_key, ttl_seconds=ttl_seconds, allow_stale=True)
+        if prev_good is not None and not prev_good[0].get("newsDegraded"):
+            preserved = dict(prev_good[0])
+            preserved["cached"] = True
+            return preserved
 
     match_level, label, summary = _synthesize_summary(
         display_symbol=display_symbol,
@@ -812,6 +1124,8 @@ def get_historical_catalyst(
         "event": event,
         "benchmarkContext": benchmark_ctx,
         "headlines": headlines,
+        "newsDegraded": news_degraded,
+        "newsStatus": news_status,
         # Backward-compatible fields
         "tier": tier_map[match_level],
         "contextBadge": benchmark_ctx["driverLabel"] if benchmark_ctx else label,
