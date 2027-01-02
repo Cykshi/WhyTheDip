@@ -17,6 +17,7 @@ export interface BinanceLiveTick {
 
 export type LiveTickListener = (tick: BinanceLiveTick) => void
 export type LiveTickSubscribe = (listener: LiveTickListener) => () => void
+export type LiveStreamStatus = 'idle' | 'live' | 'reconnecting' | 'offline'
 
 interface UseBinanceLiveStreamParams {
   symbol: string | null | undefined
@@ -30,11 +31,14 @@ interface UseBinanceLiveStreamParams {
 
 interface UseBinanceLiveStreamResult {
   isLive: boolean
+  streamStatus: LiveStreamStatus
   /** Zero-re-render pub-sub emitter for LivePriceReadout & CandleChart canvas updates. */
   subscribe: LiveTickSubscribe
   /** Throttled tick (updates at most once every 2.5s or >=0.25% move when emitThrottled=true). */
   throttledTick: BinanceLiveTick | null
 }
+
+const RETRY_DELAYS_MS: readonly number[] = [2000, 4000, 8000, 15000, 15000]
 
 const VALID_BINANCE_INTERVALS: Record<IntervalKey, string> = {
   '1m': '1m',
@@ -74,7 +78,7 @@ export function useBinanceLiveStream({
   emitThrottled = false,
   throttleMs = 2500,
 }: UseBinanceLiveStreamParams): UseBinanceLiveStreamResult {
-  const [isLive, setIsLive] = useState(false)
+  const [streamStatus, setStreamStatus] = useState<LiveStreamStatus>('idle')
   const [throttledTick, setThrottledTick] = useState<BinanceLiveTick | null>(null)
 
   const listenersRef = useRef<Set<LiveTickListener>>(new Set())
@@ -110,7 +114,7 @@ export function useBinanceLiveStream({
   const binanceInterval = VALID_BINANCE_INTERVALS[interval] ?? '1d'
 
   useEffect(() => {
-    setIsLive(false)
+    setStreamStatus('idle')
     setThrottledTick(null)
     latestTickRef.current = null
     lastThrottledAtRef.current = 0
@@ -122,11 +126,21 @@ export function useBinanceLiveStream({
 
     let disposed = false
     let activeSocket: WebSocket | null = null
-    let openedOnce = false
-    let triedFallback = false
+    let retryTimer: number | null = null
+    let attemptCount = 0
+    let endpointIndex = 0
 
-    const primaryUrl = `wss://data-stream.binance.vision/ws/${streamSym}@kline_${binanceInterval}`
-    const fallbackUrl = `wss://stream.binance.com:9443/ws/${streamSym}@kline_${binanceInterval}`
+    const endpoints: readonly string[] = [
+      `wss://data-stream.binance.vision/ws/${streamSym}@kline_${binanceInterval}`,
+      `wss://stream.binance.com:9443/ws/${streamSym}@kline_${binanceInterval}`,
+    ]
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer)
+        retryTimer = null
+      }
+    }
 
     const cleanupSocket = (ws: WebSocket | null) => {
       if (!ws) return
@@ -143,31 +157,55 @@ export function useBinanceLiveStream({
       }
     }
 
-    const connect = (url: string) => {
+    const scheduleReconnect = (failedSocket: WebSocket | null) => {
       if (disposed) return
+      if (failedSocket !== null && failedSocket !== activeSocket) return
+      cleanupSocket(activeSocket)
+      activeSocket = null
+      clearRetryTimer()
+
+      if (attemptCount >= RETRY_DELAYS_MS.length) {
+        setStreamStatus('offline')
+        return
+      }
+
+      const delayMs = RETRY_DELAYS_MS[attemptCount]
+      attemptCount += 1
+      endpointIndex = (endpointIndex + 1) % endpoints.length
+      setStreamStatus('reconnecting')
+
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null
+        if (!disposed) {
+          connect()
+        }
+      }, delayMs)
+    }
+
+    const connect = () => {
+      if (disposed) return
+      clearRetryTimer()
+      const url = endpoints[endpointIndex]
       let ws: WebSocket
       try {
         ws = new WebSocket(url)
       } catch {
-        if (!triedFallback) {
-          triedFallback = true
-          connect(fallbackUrl)
-        }
+        scheduleReconnect(null)
         return
       }
       activeSocket = ws
 
       ws.onopen = () => {
-        if (disposed) {
+        if (disposed || ws !== activeSocket) {
           cleanupSocket(ws)
           return
         }
-        openedOnce = true
-        setIsLive(true)
+        attemptCount = 0
+        setStreamStatus('live')
       }
 
       ws.onmessage = (event) => {
-        if (disposed) return
+        if (disposed || ws !== activeSocket) return
         try {
           const msg = JSON.parse(String(event.data)) as {
             k?: {
@@ -241,37 +279,45 @@ export function useBinanceLiveStream({
       }
 
       ws.onerror = () => {
-        if (disposed) return
-        if (!openedOnce && !triedFallback) {
-          triedFallback = true
-          cleanupSocket(ws)
-          connect(fallbackUrl)
-        }
+        scheduleReconnect(ws)
       }
 
       ws.onclose = () => {
-        if (disposed) return
-        if (!openedOnce && !triedFallback) {
-          triedFallback = true
-          cleanupSocket(ws)
-          connect(fallbackUrl)
-          return
-        }
-        setIsLive(false)
+        scheduleReconnect(ws)
       }
     }
 
-    connect(primaryUrl)
+    const handleOnline = () => {
+      if (disposed) return
+      if (activeSocket && activeSocket.readyState === WebSocket.OPEN) return
+      clearRetryTimer()
+      cleanupSocket(activeSocket)
+      activeSocket = null
+      attemptCount = 0
+      endpointIndex = 0
+      setStreamStatus('reconnecting')
+      connect()
+    }
+
+    window.addEventListener('online', handleOnline)
+    connect()
 
     return () => {
       disposed = true
+      window.removeEventListener('online', handleOnline)
+      clearRetryTimer()
       cleanupSocket(activeSocket)
       activeSocket = null
       latestTickRef.current = null
-      setIsLive(false)
+      setStreamStatus('idle')
       setThrottledTick(null)
     }
   }, [enabled, streamSym, symbol, binanceInterval, interval])
 
-  return { isLive, subscribe, throttledTick }
+  return {
+    isLive: streamStatus === 'live',
+    streamStatus,
+    subscribe,
+    throttledTick,
+  }
 }

@@ -10,16 +10,16 @@ powered by cached/live daily market data:
 
 from __future__ import annotations
 
+import logging
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from cache import get_cached, set_cached
-from market_data import (
-    SEBI_LAG_DAYS,
-    is_indian_equity,
-)
+from market_data import is_indian_equity
 from market_provider import apply_india_30d_lag, fetch_candles_reliable
+
+logger = logging.getLogger(__name__)
 
 BEFORE_BARS = 40
 AFTER_BARS = 10
@@ -89,7 +89,8 @@ def _load_daily_series_for_challenge(symbol: str) -> Optional[dict[str, Any]]:
         }
         set_cached(symbol, "1d", payload)
         return payload
-    except Exception:
+    except Exception as exc:
+        logger.warning("learn_challenge: daily series load failed for %s: %s", symbol, type(exc).__name__)
         return None
 
 
@@ -266,10 +267,6 @@ def generate_learn_challenge(
         backup = [item for item in pool if item[1].upper() in excluded]
         random.shuffle(backup)
         ordered_candidates.extend(backup)
-
-    cutoff_ts_india = int(
-        (datetime.now(timezone.utc) - timedelta(days=SEBI_LAG_DAYS)).timestamp()
-    )
 
     last_error = "Could not load chart data for challenge."
 

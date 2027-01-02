@@ -267,7 +267,7 @@ def _verify_password(
 def _safe_json_loads(raw: str, fallback: Any) -> Any:
     try:
         return json.loads(raw)
-    except Exception:
+    except (TypeError, json.JSONDecodeError):
         return fallback
 
 
@@ -289,24 +289,32 @@ def _serialize_profile_row(row: sqlite3.Row | None) -> dict[str, Any]:
     }
 
 
+def _hash_session_token(raw_token: str) -> str:
+    """Return a non-reversible SHA-256 storage digest for a session Bearer token."""
+    digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    return f"sha256${digest}"
+
+
 def _issue_session(conn: sqlite3.Connection, user_id: int) -> str:
     now = _utc_now()
-    token = secrets.token_urlsafe(32)
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_session_token(raw_token)
     expires = now + timedelta(days=SESSION_DAYS)
     conn.execute(
         """
         INSERT INTO sessions (token, user_id, created_at, expires_at)
         VALUES (?, ?, ?, ?)
         """,
-        (token, user_id, _utc_iso(now), _utc_iso(expires)),
+        (token_hash, user_id, _utc_iso(now), _utc_iso(expires)),
     )
-    return token
+    return raw_token
 
 
 def _resolve_session(conn: sqlite3.Connection, token: str) -> sqlite3.Row:
     if not token or len(token) < 16:
         raise ProfileError("Session expired or invalid. Please sign in again.", 401)
 
+    token_hash = _hash_session_token(token)
     row = conn.execute(
         """
         SELECT
@@ -322,7 +330,7 @@ def _resolve_session(conn: sqlite3.Connection, token: str) -> sqlite3.Row:
         JOIN users u ON u.id = s.user_id
         WHERE s.token = ?
         """,
-        (token,),
+        (token_hash,),
     ).fetchone()
 
     if row is None:
@@ -334,7 +342,7 @@ def _resolve_session(conn: sqlite3.Connection, token: str) -> sqlite3.Row:
         expires_dt = datetime.min.replace(tzinfo=timezone.utc)
 
     if expires_dt <= _utc_now():
-        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        conn.execute("DELETE FROM sessions WHERE token = ?", (token_hash,))
         conn.commit()
         raise ProfileError("Your session has expired. Please sign in again.", 401)
 
@@ -619,15 +627,19 @@ def change_password(token: str, current_password: str, new_password: str) -> dic
             """,
             (new_hash, new_salt, now_iso, user_id),
         )
+        # Revoke every active session (old current token + all other devices) and issue a rotated token
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        rotated_token = _issue_session(conn, user_id)
         conn.commit()
 
-    return {"ok": True, "updatedAt": now_iso}
+    return {"ok": True, "updatedAt": now_iso, "token": rotated_token}
 
 
 def logout_session(token: str) -> dict[str, Any]:
     if token:
+        token_hash = _hash_session_token(token)
         with _connect() as conn:
-            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token_hash,))
             conn.commit()
     return {"ok": True}
 

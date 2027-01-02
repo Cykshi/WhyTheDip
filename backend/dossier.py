@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 from datetime import datetime, timezone
@@ -31,6 +32,13 @@ from market_data import (
     normalize_symbol,
     parse_dex_symbol,
 )
+from market_provider import (
+    INDIA_VALUATION_LAG_NOTE,
+    apply_india_30d_lag,
+    get_india_30d_cutoff_date,
+)
+
+logger = logging.getLogger(__name__)
 
 CRYPTO_DESCRIPTIONS: dict[str, str] = {
     "BTC": (
@@ -229,11 +237,17 @@ def _compute_30d_volatility(candles: list[dict[str, Any]]) -> Optional[float]:
     return round(ann_vol, 1)
 
 
-def _extract_upcoming_events(ticker: yf.Ticker, info: dict[str, Any]) -> tuple[Optional[str], list[dict[str, Any]]]:
-    """Extract next earnings date and ex-dividend date when available."""
+def _extract_upcoming_events(
+    ticker: yf.Ticker,
+    info: dict[str, Any],
+    *,
+    is_lagged: bool = False,
+) -> tuple[Optional[str], list[dict[str, Any]]]:
+    """Extract next earnings date and ex-dividend date when available (filtered for 30d Indian lag)."""
     events: list[dict[str, Any]] = []
     next_earnings_iso: Optional[str] = None
     today = datetime.now(timezone.utc).date()
+    cutoff_iso = get_india_30d_cutoff_date() if is_lagged else None
 
     # Check ticker.calendar (can be dict or DataFrame depending on yfinance version)
     try:
@@ -250,22 +264,23 @@ def _extract_upcoming_events(ticker: yf.Ticker, info: dict[str, Any]) -> tuple[O
             ex_div = cal.get("Ex-Dividend Date")
             if hasattr(ex_div, "isoformat"):
                 ex_iso = ex_div.isoformat()[:10]
-                try:
-                    ex_d = datetime.strptime(ex_iso, "%Y-%m-%d").date()
-                    days_until = (ex_d - today).days
-                    if days_until >= -7:
-                        events.append(
-                            {
-                                "type": "dividend",
-                                "label": "Ex-Dividend Date",
-                                "date": ex_iso,
-                                "daysUntil": days_until,
-                            }
-                        )
-                except ValueError:
-                    pass
-    except Exception:
-        pass
+                if cutoff_iso is None or ex_iso <= cutoff_iso:
+                    try:
+                        ex_d = datetime.strptime(ex_iso, "%Y-%m-%d").date()
+                        days_until = (ex_d - today).days
+                        if days_until >= -7 or is_lagged:
+                            events.append(
+                                {
+                                    "type": "dividend",
+                                    "label": "Ex-Dividend Date",
+                                    "date": ex_iso,
+                                    "daysUntil": days_until,
+                                }
+                            )
+                    except ValueError:
+                        pass
+    except Exception as exc:
+        logger.debug("dossier: calendar parse skipped for %s: %s", getattr(ticker, "ticker", "unknown"), type(exc).__name__)
 
     # Fallback: check info earningsTimestamp
     if not next_earnings_iso:
@@ -274,20 +289,29 @@ def _extract_upcoming_events(ticker: yf.Ticker, info: dict[str, Any]) -> tuple[O
             next_earnings_iso = _utc_date_from_ts(int(ts))
 
     if next_earnings_iso:
-        try:
-            ed_date = datetime.strptime(next_earnings_iso[:10], "%Y-%m-%d").date()
-            days_until = (ed_date - today).days
-            events.insert(
-                0,
-                {
-                    "type": "earnings",
-                    "label": "Next Earnings Report",
-                    "date": next_earnings_iso[:10],
-                    "daysUntil": days_until,
-                },
-            )
-        except ValueError:
-            pass
+        norm_ed = next_earnings_iso[:10]
+        if cutoff_iso is not None and norm_ed > cutoff_iso:
+            # Exclude post-cutoff earnings dates inside/after the 30-day Indian lag window
+            next_earnings_iso = None
+        else:
+            try:
+                ed_date = datetime.strptime(norm_ed, "%Y-%m-%d").date()
+                days_until = (ed_date - today).days
+                events.insert(
+                    0,
+                    {
+                        "type": "earnings",
+                        "label": "Next Earnings Report",
+                        "date": norm_ed,
+                        "daysUntil": days_until,
+                    },
+                )
+            except ValueError:
+                pass
+
+    # Final guard: strictly exclude any event date newer than the 30-day India cutoff
+    if cutoff_iso is not None:
+        events = [ev for ev in events if str(ev.get("date") or "")[:10] <= cutoff_iso]
 
     return next_earnings_iso, events
 
@@ -296,13 +320,21 @@ def _build_stock_dossier(
     symbol: str,
     meta: dict[str, str],
     daily_candles: list[dict[str, Any]],
+    *,
+    is_lagged: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build Present vitals + Catalysts context for US / Indian stocks via yfinance."""
     ticker = yf.Ticker(symbol)
+    info_failed = False
     try:
         info = ticker.info or {}
-    except Exception:
+    except Exception as exc:
+        logger.warning("yfinance ticker.info failed for %s: %s", symbol, exc)
         info = {}
+        info_failed = True
+
+    if info_failed and not daily_candles:
+        raise RuntimeError(f"Unable to fetch company profile or history for {symbol}.")
 
     currency = meta["currency"]
     raw_summary = info.get("longBusinessSummary") or ""
@@ -315,10 +347,26 @@ def _build_stock_dossier(
     industry = info.get("industry") or (
         "Indian NSE / BSE Market" if meta["assetType"] == "IN" else "Public Equity"
     )
-    market_cap = info.get("marketCap")
-    market_cap_num = float(market_cap) if isinstance(market_cap, (int, float)) and market_cap > 0 else None
+    website = info.get("website") if isinstance(info.get("website"), str) else None
+    country = info.get("country") if isinstance(info.get("country"), str) else None
+    employees = (
+        int(info["fullTimeEmployees"])
+        if isinstance(info.get("fullTimeEmployees"), (int, float)) and info["fullTimeEmployees"] > 0
+        else None
+    )
 
-    next_earnings_iso, upcoming_events = _extract_upcoming_events(ticker, info)
+    if is_lagged:
+        # Suppress live price-derived valuation fields (market cap, P/E, P/B, P/S, yield, live targets)
+        market_cap_num = None
+    else:
+        market_cap = info.get("marketCap")
+        market_cap_num = (
+            float(market_cap) if isinstance(market_cap, (int, float)) and market_cap > 0 else None
+        )
+
+    next_earnings_iso, upcoming_events = _extract_upcoming_events(
+        ticker, info, is_lagged=is_lagged
+    )
 
     # 1. Growth (Revenue Growth YoY)
     rev_growth = info.get("revenueGrowth")
@@ -366,21 +414,48 @@ def _build_stock_dossier(
         dte_val = "N/A"
         dte_detail = "Not reported by feed"
 
-    # 4. Valuation (Trailing P/E Ratio, fallback Forward P/E)
-    pe_raw = info.get("trailingPE") or info.get("forwardPE")
-    pe_label_suffix = "" if info.get("trailingPE") else " (Fwd)"
-    if isinstance(pe_raw, (int, float)) and math.isfinite(pe_raw) and pe_raw > 0:
-        pe_val_num = float(pe_raw)
-        pe_status = "healthy" if pe_val_num <= 28 else ("watch" if pe_val_num <= 55 else "risk")
-        pe_val = f"{pe_val_num:.1f}×{pe_label_suffix}"
-        pe_detail = "Reasonable earnings multiple" if pe_status == "healthy" else (
-            "Growth expectations priced in" if pe_status == "watch" else "Priced for high growth — sensitive to misses"
-        )
-    else:
+    # 4. Valuation (Trailing P/E Ratio, fallback Forward P/E) — suppressed for 30d-lagged Indian stocks
+    if is_lagged:
         pe_val_num = None
-        pe_status = "risk" if (mg_pct is not None and mg_pct < 0) else "na"
-        pe_val = "Loss" if pe_status == "risk" else "N/A"
-        pe_detail = "No positive trailing earnings" if pe_status == "risk" else "Not reported by feed"
+        pe_status = "na"
+        pe_val = "30d lag"
+        pe_detail = "Hidden to respect India 30-day lag"
+        valuation_vital = {
+            "id": "valuation",
+            "label": "Live Valuation (Hidden)",
+            "jargonTerm": "Live Valuation · 30d Lag",
+            "value": pe_val,
+            "status": pe_status,
+            "detail": pe_detail,
+            "tooltip": INDIA_VALUATION_LAG_NOTE,
+        }
+    else:
+        pe_raw = info.get("trailingPE") or info.get("forwardPE")
+        pe_label_suffix = "" if info.get("trailingPE") else " (Fwd)"
+        if isinstance(pe_raw, (int, float)) and math.isfinite(pe_raw) and pe_raw > 0:
+            pe_val_num = float(pe_raw)
+            pe_status = "healthy" if pe_val_num <= 28 else ("watch" if pe_val_num <= 55 else "risk")
+            pe_val = f"{pe_val_num:.1f}×{pe_label_suffix}"
+            pe_detail = "Reasonable earnings multiple" if pe_status == "healthy" else (
+                "Growth expectations priced in" if pe_status == "watch" else "Priced for high growth — sensitive to misses"
+            )
+        else:
+            pe_val_num = None
+            pe_status = "risk" if (mg_pct is not None and mg_pct < 0) else "na"
+            pe_val = "Loss" if pe_status == "risk" else "N/A"
+            pe_detail = "No positive trailing earnings" if pe_status == "risk" else "Not reported by feed"
+        valuation_vital = {
+            "id": "valuation",
+            "label": "Valuation",
+            "jargonTerm": "Trailing P/E Ratio",
+            "value": pe_val,
+            "status": pe_status,
+            "detail": pe_detail,
+            "tooltip": (
+                "Price-to-Earnings (P/E) shows how many years of current annual profits investors "
+                "are paying for one share. High P/E stocks can rally fast, but tend to dip sharply on earnings misses."
+            ),
+        }
 
     vitals = [
         {
@@ -419,18 +494,7 @@ def _build_stock_dossier(
                 "generally signals a conservative balance sheet; above 2.0× raises risk when rates rise."
             ),
         },
-        {
-            "id": "valuation",
-            "label": "Valuation",
-            "jargonTerm": "Trailing P/E Ratio",
-            "value": pe_val,
-            "status": pe_status,
-            "detail": pe_detail,
-            "tooltip": (
-                "Price-to-Earnings (P/E) shows how many years of current annual profits investors "
-                "are paying for one share. High P/E stocks can rally fast, but tend to dip sharply on earnings misses."
-            ),
-        },
+        valuation_vital,
     ]
 
     # Grounded deterministic drivers & dip triggers (educational — zero buy/sell advice)
@@ -505,8 +569,27 @@ def _build_stock_dossier(
         "summary": summary,
         "sector": sector,
         "industry": industry,
+        "website": website,
+        "country": country,
+        "fullTimeEmployees": employees,
         "marketCap": market_cap_num,
-        "marketCapFormatted": _format_compact_currency(market_cap_num, currency),
+        "marketCapFormatted": "30d lag" if is_lagged else _format_compact_currency(market_cap_num, currency),
+        "trailingPE": None if is_lagged else (
+            round(float(info["trailingPE"]), 2)
+            if isinstance(info.get("trailingPE"), (int, float)) and math.isfinite(info["trailingPE"]) and info["trailingPE"] > 0
+            else None
+        ),
+        "forwardPE": None if is_lagged else (
+            round(float(info["forwardPE"]), 2)
+            if isinstance(info.get("forwardPE"), (int, float)) and math.isfinite(info["forwardPE"]) and info["forwardPE"] > 0
+            else None
+        ),
+        "targetMeanPrice": None if is_lagged else (
+            round(float(info["targetMeanPrice"]), 4)
+            if isinstance(info.get("targetMeanPrice"), (int, float)) and math.isfinite(info["targetMeanPrice"]) and info["targetMeanPrice"] > 0
+            else None
+        ),
+        "valuationLagNote": INDIA_VALUATION_LAG_NOTE if is_lagged else None,
         "currency": currency,
         "nextEarningsDate": next_earnings_iso,
         "vitals": vitals,
@@ -571,7 +654,8 @@ def _build_crypto_or_dex_dossier(
                         if qv > 0:
                             vol_24h = qv
                             break
-            except Exception:
+            except Exception as exc:
+                logger.debug("dossier: binance 24hr ticker attempt failed for %s: %s", binance_sym, type(exc).__name__)
                 continue
 
         # Try yfinance market cap for major crypto pairs
@@ -582,8 +666,8 @@ def _build_crypto_or_dex_dossier(
                 fdv_val = float(mc)
                 liquidity_or_fdv = fdv_val
                 liquidity_label = "Market Cap"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("dossier: yfinance crypto market cap lookup skipped for %s: %s", base, type(exc).__name__)
 
         summary = CRYPTO_DESCRIPTIONS.get(
             base,
@@ -751,7 +835,7 @@ def _maybe_polish_catalysts_with_gemini(
     try:
         from google import genai
         from google.genai import types
-    except Exception:
+    except ImportError:
         return False
 
     context = {
@@ -791,55 +875,93 @@ def _maybe_polish_catalysts_with_gemini(
             catalysts["bullishDrivers"] = bull[:3]
             catalysts["dipTriggers"] = bear[:3]
             return True
-    except Exception:
+    except Exception as exc:
+        logger.warning("dossier: Gemini catalyst polish failed for %s: %s", display_sym, type(exc).__name__)
         return False
     return False
 
 
 def get_company_dossier(symbol: str) -> dict[str, Any]:
-    """Build or retrieve 24h-cached Company/Asset Dossier (Present, Past, Catalysts)."""
+    """Build or retrieve 24h-cached Company/Asset Dossier (Present, Past, Catalysts) with stale fallback."""
     norm_symbol = normalize_symbol(symbol)
-    cache_key = f"v21::{norm_symbol}"
+    cache_key = f"v22::{norm_symbol}"
     cached = get_namespace_cached("dossier", cache_key)
     if cached is not None:
         payload, fetched_at = cached
         return {**payload, "cached": True, "fetchedAt": int(fetched_at)}
 
+    # Keep any expired snapshot ready so transient upstream failures return stale data instead of 503
+    stale_snapshot = get_namespace_cached("dossier", cache_key, allow_stale=True)
+
     meta = detect_symbol_meta(norm_symbol)
     is_lagged = is_indian_equity(norm_symbol)
 
-    # For DEX pools, NEVER fire a second concurrent GeckoTerminal OHLCV call if any cached candles exist
-    daily_candles: list[dict[str, Any]] = []
-    if is_dex_symbol(norm_symbol):
-        cached_any = get_any_cached_candles(norm_symbol)
-        if cached_any is not None:
-            _iv, cached_payload, _ts = cached_any
-            daily_candles = cached_payload.get("candles") or []
+    try:
+        # For DEX pools, NEVER fire a second concurrent GeckoTerminal OHLCV call if any cached candles exist
+        daily_candles: list[dict[str, Any]] = []
+        history_failed = False
+        if is_dex_symbol(norm_symbol):
+            cached_any = get_any_cached_candles(norm_symbol)
+            if cached_any is not None:
+                _iv, cached_payload, _ts = cached_any
+                daily_candles = cached_payload.get("candles") or []
+            else:
+                try:
+                    daily_candles, fetched_meta = fetch_daily_history_for_analysis(norm_symbol, years=3)
+                    meta = {**meta, **fetched_meta}
+                except Exception as exc:
+                    logger.warning("DEX dossier history fetch failed for %s: %s", norm_symbol, exc)
+                    daily_candles = []
+                    history_failed = True
         else:
             try:
                 daily_candles, fetched_meta = fetch_daily_history_for_analysis(norm_symbol, years=3)
                 meta = {**meta, **fetched_meta}
-            except Exception:
+            except Exception as exc:
+                logger.warning("Dossier history fetch failed for %s: %s", norm_symbol, exc)
                 daily_candles = []
-    else:
-        try:
-            daily_candles, fetched_meta = fetch_daily_history_for_analysis(norm_symbol, years=3)
-            meta = {**meta, **fetched_meta}
-        except Exception:
-            daily_candles = []
+                history_failed = True
 
-    past = _compute_past_drawdowns(daily_candles, is_lagged=is_lagged)
+        if is_lagged and daily_candles:
+            daily_candles = apply_india_30d_lag(daily_candles, norm_symbol)
 
-    if is_dex_symbol(norm_symbol) or is_crypto_symbol(norm_symbol):
-        present, catalysts = _build_crypto_or_dex_dossier(norm_symbol, meta, daily_candles)
-    else:
-        present, catalysts = _build_stock_dossier(norm_symbol, meta, daily_candles)
+        past = _compute_past_drawdowns(daily_candles, is_lagged=is_lagged)
 
-    ai_polished = _maybe_polish_catalysts_with_gemini(
-        display_sym=meta.get("displaySymbol") or norm_symbol,
-        present=present,
-        past=past,
-        catalysts=catalysts,
+        if is_dex_symbol(norm_symbol) or is_crypto_symbol(norm_symbol):
+            present, catalysts = _build_crypto_or_dex_dossier(norm_symbol, meta, daily_candles)
+            if history_failed and stale_snapshot is not None:
+                raise RuntimeError(f"Upstream history unavailable for {norm_symbol}.")
+        else:
+            present, catalysts = _build_stock_dossier(
+                norm_symbol,
+                meta,
+                daily_candles,
+                is_lagged=is_lagged,
+            )
+
+        ai_polished = _maybe_polish_catalysts_with_gemini(
+            display_sym=meta.get("displaySymbol") or norm_symbol,
+            present=present,
+            past=past,
+            catalysts=catalysts,
+        )
+    except Exception as exc:
+        logger.warning("Dossier build failed for %s: %s", norm_symbol, exc)
+        if stale_snapshot is not None:
+            stale_payload, stale_ts = stale_snapshot
+            return {
+                **stale_payload,
+                "cached": True,
+                "stale": True,
+                "staleFallback": True,
+                "fetchedAt": int(stale_ts),
+            }
+        raise
+
+    as_of_date = (
+        _utc_date_from_ts(int(daily_candles[-1]["time"]))
+        if daily_candles
+        else (get_india_30d_cutoff_date() if is_lagged else None)
     )
 
     payload = {
@@ -849,7 +971,10 @@ def get_company_dossier(symbol: str) -> dict[str, Any]:
         "assetType": meta["assetType"],
         "currency": meta["currency"],
         "isLagged": is_lagged,
+        "isDelayed30d": is_lagged,
+        "asOfDate": as_of_date,
         "lagNote": SEBI_LAG_NOTE if is_lagged else None,
+        "valuationLagNote": INDIA_VALUATION_LAG_NOTE if is_lagged else None,
         "aiPolished": ai_polished,
         "present": present,
         "past": past,

@@ -111,6 +111,8 @@ async function buildApiErrorFromResponse(res: Response): Promise<ApiError> {
   })
 }
 
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
 export async function apiFetch(
   url: string,
   init: RequestInit = {},
@@ -134,8 +136,19 @@ export async function apiFetch(
     controller.abort(new DOMException('Request timed out', 'TimeoutError'))
   }, timeoutMs)
 
+  const method = (init.method ?? 'GET').toUpperCase()
+  const headers = new Headers(init.headers)
+  if (STATE_CHANGING_METHODS.has(method) && !headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'WhyTheDip')
+  }
+
   try {
-    return await fetch(url, { ...init, signal: controller.signal })
+    return await fetch(url, {
+      ...init,
+      headers,
+      credentials: init.credentials ?? 'include',
+      signal: controller.signal,
+    })
   } catch (err: unknown) {
     // Preserve intentional caller cancellations (e.g., React useEffect unmount)
     if (externalSignal?.aborted) {

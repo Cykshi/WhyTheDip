@@ -15,6 +15,7 @@ Explains *what actually happened on a specific clicked candle date* using:
 from __future__ import annotations
 
 import html
+import logging
 import os
 import re
 import time
@@ -38,7 +39,6 @@ from cache import (
     set_namespace_cached,
 )
 from market_data import (
-    SEBI_LAG_DAYS,
     detect_symbol_meta,
     is_indian_equity,
     normalize_symbol,
@@ -46,7 +46,10 @@ from market_data import (
 from market_provider import (
     CIRCUIT_BREAKERS,
     fetch_candles_reliable,
+    get_india_30d_cutoff_date,
 )
+
+logger = logging.getLogger(__name__)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -219,7 +222,7 @@ def _is_safe_http_url(url: str) -> bool:
     try:
         parsed = urlparse(url.strip())
         return parsed.scheme in ("http", "https") and bool(parsed.netloc)
-    except Exception:
+    except ValueError:
         return False
 
 
@@ -392,7 +395,7 @@ def _parse_rss_items(
                 pub_dt = pub_dt.replace(tzinfo=timezone.utc)
             else:
                 pub_dt = pub_dt.astimezone(timezone.utc)
-        except Exception:
+        except (TypeError, ValueError):
             continue
 
         pub_date = pub_dt.date()
@@ -478,7 +481,8 @@ def _fetch_secondary_rss_fallback(
                         default_source=default_src,
                     )
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("catalyst: secondary RSS feed '%s' failed: %s", default_src, type(exc).__name__)
                 continue
 
     if not any_ok:
@@ -502,7 +506,7 @@ def _fetch_date_exact_google_news(
     """Fetch exact-date news via resilient waterfall returning (status: 'ok'|'degraded', headlines)."""
     today_utc = datetime.now(timezone.utc).date()
     max_allowed_date = (
-        today_utc - timedelta(days=SEBI_LAG_DAYS)
+        date.fromisoformat(get_india_30d_cutoff_date())
         if is_indian
         else today_utc + timedelta(days=1)
     )
@@ -650,8 +654,8 @@ def _fetch_corporate_actions_cached(symbol: str, asset_type: str) -> dict[str, A
                             "surprisePct": None if pd.isna(surp) else round(float(surp), 2),
                         }
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("catalyst: earnings dates lookup skipped for %s: %s", symbol, type(exc).__name__)
 
         # 2. Stock splits
         try:
@@ -666,8 +670,8 @@ def _fetch_corporate_actions_cached(symbol: str, asset_type: str) -> dict[str, A
                                 "ratio": round(ratio, 4),
                             }
                         )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("catalyst: stock splits lookup skipped for %s: %s", symbol, type(exc).__name__)
 
         # 3. Ex-dividend dates
         try:
@@ -682,8 +686,8 @@ def _fetch_corporate_actions_cached(symbol: str, asset_type: str) -> dict[str, A
                                 "amount": round(amt, 4),
                             }
                         )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("catalyst: dividends lookup skipped for %s: %s", symbol, type(exc).__name__)
 
         return {
             "earnings": earnings_list,
@@ -696,8 +700,8 @@ def _fetch_corporate_actions_cached(symbol: str, asset_type: str) -> dict[str, A
         with ThreadPoolExecutor(max_workers=1) as pool:
             fut = pool.submit(_load_all)
             result = fut.result(timeout=4.5)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("catalyst: corporate actions load failed for %s: %s", symbol, type(exc).__name__)
 
     set_namespace_cached("corp_actions", cache_key, result)
     return result
@@ -814,7 +818,8 @@ def _get_daily_candles_cached(symbol: str) -> list[dict[str, Any]]:
             },
         )
         return candles
-    except Exception:
+    except Exception as exc:
+        logger.warning("catalyst: daily benchmark candles failed for %s: %s", symbol, type(exc).__name__)
         return []
 
 
@@ -1031,7 +1036,7 @@ def get_historical_catalyst(
 
     today_utc = datetime.now(timezone.utc).date()
     if is_indian:
-        max_in_date = today_utc - timedelta(days=SEBI_LAG_DAYS)
+        max_in_date = date.fromisoformat(get_india_30d_cutoff_date())
         if target_date > max_in_date:
             target_date = max_in_date
 

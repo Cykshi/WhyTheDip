@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import logging
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -18,6 +19,8 @@ from typing import Any
 import httpx
 
 from cache import get_namespace_cached, set_namespace_cached
+
+logger = logging.getLogger(__name__)
 
 NEWS_NAMESPACE = "news"
 NEWS_CACHE_KEY = "latest_all"
@@ -98,7 +101,7 @@ def _parse_timestamp(raw: str | None) -> int:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp())
-    except Exception:
+    except (TypeError, ValueError):
         pass
     try:
         iso = text.replace("Z", "+00:00")
@@ -106,7 +109,7 @@ def _parse_timestamp(raw: str | None) -> int:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp())
-    except Exception:
+    except (TypeError, ValueError):
         return int(time.time())
 
 
@@ -252,7 +255,8 @@ async def _fetch_single_feed(
         resp = await client.get(url)
         resp.raise_for_status()
         return _parse_rss_xml(resp.text, default_source=source_name, category=category)
-    except Exception:
+    except Exception as exc:
+        logger.warning("news_feed: RSS fetch failed for %s: %s", source_name, type(exc).__name__)
         return []
 
 

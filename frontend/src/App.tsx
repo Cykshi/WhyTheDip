@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   Calculator,
   CandlestickChart,
   Clock,
@@ -17,6 +18,7 @@ import {
   Star,
   TrendingUp,
   Wallet,
+  X,
   Zap,
 } from 'lucide-react'
 import {
@@ -30,21 +32,41 @@ import {
   pingHealth,
 } from './api/client'
 import { useCurrency } from './context/CurrencyContext'
+import { useProfile } from './context/ProfileContext'
 import { useBinanceLiveStream } from './hooks/useBinanceLiveStream'
-import { BarReplayControls, type ReplaySpeed } from './components/BarReplayControls'
-import { CandleChart } from './components/CandleChart'
-import { CandleXRay } from './components/CandleXRay'
-import { CompanyDossier } from './components/CompanyDossier'
+import type { ReplaySpeed } from './components/BarReplayControls'
+import { ErrorBoundary, LazyPanelSkeleton } from './components/ErrorBoundary'
 import { Footer } from './components/Footer'
 import { HomeScreen } from './components/HomeScreen'
-import { LearnersGuide } from './components/LearnersGuide'
 import { LivePriceReadout } from './components/LivePriceReadout'
-import { PracticeWallet } from './components/PracticeWallet'
-import { ProfileModal } from './components/ProfileModal'
 import { StatusBanner } from './components/StatusBanner'
 import { useToast } from './components/Toast'
+
+const BarReplayControls = lazy(() =>
+  import('./components/BarReplayControls').then((m) => ({ default: m.BarReplayControls })),
+)
+const CandleChart = lazy(() =>
+  import('./components/CandleChart').then((m) => ({ default: m.CandleChart })),
+)
+const CandleXRay = lazy(() =>
+  import('./components/CandleXRay').then((m) => ({ default: m.CandleXRay })),
+)
+const CompanyDossier = lazy(() =>
+  import('./components/CompanyDossier').then((m) => ({ default: m.CompanyDossier })),
+)
+const LearnersGuide = lazy(() =>
+  import('./components/LearnersGuide').then((m) => ({ default: m.LearnersGuide })),
+)
+const PracticeWallet = lazy(() =>
+  import('./components/PracticeWallet').then((m) => ({ default: m.PracticeWallet })),
+)
+const ProfileModal = lazy(() =>
+  import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal })),
+)
+const WhatIfSimulator = lazy(() =>
+  import('./components/WhatIfSimulator').then((m) => ({ default: m.WhatIfSimulator })),
+)
 import { TopHeader } from './components/TopHeader'
-import { WhatIfSimulator } from './components/WhatIfSimulator'
 import {
   canonicalHighlightSymbol,
   getHighlights,
@@ -204,6 +226,7 @@ export default function App() {
     formatMoney: formatDisplayMoney,
     getEffectiveCurrency,
   } = useCurrency()
+  const { modalOpen: profileModalOpen } = useProfile()
   const { showToast } = useToast()
   const initialRoute = useMemo(() => readInitialRoute(), [])
   const [viewMode, setViewMode] = useState<ViewMode>(initialRoute.viewMode)
@@ -694,7 +717,7 @@ export default function App() {
 
   // Live 1-Second Binance WebSocket Stream (zero-re-render pub-sub; throttled 2.5s only for Play Money tab)
   const {
-    isLive: isBinanceLive,
+    streamStatus: binanceStreamStatus,
     subscribe: subscribeLiveTick,
     throttledTick: binanceThrottledTick,
   } = useBinanceLiveStream({
@@ -709,6 +732,9 @@ export default function App() {
     emitThrottled: activeTab === 'wallet',
     throttleMs: 2500,
   })
+
+  // Session-only per-symbol dismissal for the upfront DEX risk guardrail
+  const [dismissedDexCaution, setDismissedDexCaution] = useState<Record<string, boolean>>({})
 
   const activeThrottledTick = useMemo(() => {
     if (!binanceThrottledTick || !series || isBlindReplayActive) return null
@@ -1235,9 +1261,23 @@ export default function App() {
       )}
 
       {viewMode === 'learn' ? (
-        <LearnersGuide
-          onTryLiveChart={(sym) => handleSelectSymbol(sym || symbol || 'NVDA', undefined, true)}
-        />
+        <div className="flex-1 flex flex-col">
+          <ErrorBoundary label="Learn Hub" minHeightClass="min-h-[480px]">
+            <Suspense
+              fallback={
+                <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6">
+                  <LazyPanelSkeleton label="Loading Learn Hub…" heightClass="min-h-[480px]" />
+                </div>
+              }
+            >
+              <LearnersGuide
+                onTryLiveChart={(sym) =>
+                  handleSelectSymbol(sym || symbol || 'NVDA', undefined, true)
+                }
+              />
+            </Suspense>
+          </ErrorBoundary>
+        </div>
       ) : viewMode === 'home' ? (
         <HomeScreen
           homeFeed={homeFeed}
@@ -1292,6 +1332,43 @@ export default function App() {
               </div>
             )}
 
+            {/* Upfront DEX Volatility / Low-Liquidity Caution Strip (dismissible per-symbol in session) */}
+            {(() => {
+              const activeSym = series?.symbol ?? symbol
+              const isDexPool =
+                String(series?.assetType ?? '').toUpperCase() === 'DEX' ||
+                activeSym.toUpperCase().startsWith('DEX:')
+              const dexKey = canonicalHighlightSymbol(activeSym)
+              if (!isDexPool || dismissedDexCaution[dexKey]) return null
+              return (
+                <div
+                  role="note"
+                  className="rounded-[14px] bg-amber-500/[0.09] border border-amber-400/30 backdrop-blur-xl px-3.5 py-2 flex items-center justify-between gap-2.5 text-xs text-amber-100"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle
+                      className="w-3.5 h-3.5 text-amber-300 shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span className="leading-snug">
+                      On-chain DEX pool — thin liquidity and sudden swings or rug-pulls happen
+                      often. Educational simulation only.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDismissedDexCaution((prev) => ({ ...prev, [dexKey]: true }))
+                    }
+                    aria-label="Dismiss DEX risk notice"
+                    className="w-6 h-6 rounded-full hover:bg-white/[0.10] text-amber-200/70 hover:text-white flex items-center justify-center shrink-0 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  </button>
+                </div>
+              )
+            })()}
+
             {/* One-Frame Split Chart Workspace (fits cleanly inside standard laptop viewport) */}
             <main className="flex flex-col lg:flex-row gap-4 items-stretch lg:h-[calc(100vh-76px)] lg:min-h-[500px] lg:max-h-[calc(100vh-76px)]">
               {/* Left Chart Card (~66%) */}
@@ -1320,7 +1397,7 @@ export default function App() {
                       >
                         {badge.label}
                       </span>
-                      {isBinanceLive && !isBlindReplayActive && (
+                      {!isBlindReplayActive && binanceStreamStatus === 'live' && (
                         <span
                           title="Streaming real-time 1-second trades via Binance WebSocket"
                           className="inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wide px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 shrink-0"
@@ -1330,6 +1407,15 @@ export default function App() {
                             <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
                           </span>
                           LIVE
+                        </span>
+                      )}
+                      {!isBlindReplayActive && binanceStreamStatus === 'reconnecting' && (
+                        <span
+                          title="Live crypto stream interrupted — reconnecting automatically"
+                          className="inline-flex items-center gap-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-amber-200 shrink-0"
+                        >
+                          <span className="inline-flex rounded-full h-1.5 w-1.5 bg-amber-400 animate-pulse" />
+                          Reconnecting
                         </span>
                       )}
                       <button
@@ -1612,30 +1698,44 @@ export default function App() {
                     </div>
                   ) : series && displayedCandles.length > 0 ? (
                     <>
-                      <CandleChart
-                        symbol={series.symbol}
-                        displaySymbol={series.displaySymbol || series.symbol}
-                        assetType={series.assetType}
-                        chartMode={chartMode}
-                        interval={series.interval}
-                        activeRange={series.range ?? activeRange}
-                        rangeChangePct={series.rangeChangePct}
-                        currency={series.currency}
-                        candles={displayedCandles}
-                        selectedCandle={selectedCandle}
-                        showAnomalies={showAnomalies}
-                        activeTab={activeTab}
-                        priceLineOverlays={activePriceLines}
-                        showBenchmark={showBenchmark}
-                        benchmark={benchmark}
-                        isReplayActive={isBlindReplayActive}
-                        isPickingReplayCutoff={isPickingReplayCutoff}
-                        subscribeLiveTick={subscribeLiveTick}
-                        isMeasureActive={isMeasureActive}
-                        onExitMeasure={() => setIsMeasureActive(false)}
-                        showTrendLine={showTrendLine}
-                        onSelectCandle={handleSelectCandle}
-                      />
+                      <ErrorBoundary label="Interactive Chart" minHeightClass="h-full min-h-[340px]">
+                        <Suspense
+                          fallback={
+                            <div className="h-full min-h-[340px] flex items-center justify-center gap-2 text-xs text-[#94A3B8]">
+                              <RefreshCw
+                                className="w-4 h-4 animate-spin text-sky-400"
+                                strokeWidth={1.75}
+                              />
+                              <span>Loading interactive chart…</span>
+                            </div>
+                          }
+                        >
+                          <CandleChart
+                            symbol={series.symbol}
+                            displaySymbol={series.displaySymbol || series.symbol}
+                            assetType={series.assetType}
+                            chartMode={chartMode}
+                            interval={series.interval}
+                            activeRange={series.range ?? activeRange}
+                            rangeChangePct={series.rangeChangePct}
+                            currency={series.currency}
+                            candles={displayedCandles}
+                            selectedCandle={selectedCandle}
+                            showAnomalies={showAnomalies}
+                            activeTab={activeTab}
+                            priceLineOverlays={activePriceLines}
+                            showBenchmark={showBenchmark}
+                            benchmark={benchmark}
+                            isReplayActive={isBlindReplayActive}
+                            isPickingReplayCutoff={isPickingReplayCutoff}
+                            subscribeLiveTick={subscribeLiveTick}
+                            isMeasureActive={isMeasureActive}
+                            onExitMeasure={() => setIsMeasureActive(false)}
+                            showTrendLine={showTrendLine}
+                            onSelectCandle={handleSelectCandle}
+                          />
+                        </Suspense>
+                      </ErrorBoundary>
                       {loading && (
                         <div className="pointer-events-none absolute inset-0 bg-[#070B14]/60 backdrop-blur-[2px] flex items-center justify-center z-20">
                           <div className="px-4 py-2 rounded-full bg-[#0D1322]/95 border border-white/[0.12] text-xs font-medium text-white flex items-center gap-2 shadow-xl">
@@ -1665,28 +1765,36 @@ export default function App() {
 
                 {/* Floating Practice Replay Controls */}
                 {isReplayOpen && series && (
-                  <BarReplayControls
-                    currency={currencyKey}
-                    currentIndex={replayIndex}
-                    totalBars={series.candles.length}
-                    edgeBar={replayEdgeBar}
-                    isPlaying={replayPlaying}
-                    speed={replaySpeed}
-                    isPickingCutoff={isPickingReplayCutoff}
-                    openPosition={replayOpenPos}
-                    closedResult={replayClosedResult}
-                    onTogglePickCutoff={() => setIsPickingReplayCutoff((v) => !v)}
-                    onRandomBlindDate={startRandomBlindDate}
-                    onStepBack={stepReplayBack}
-                    onStepNext={stepReplayForward}
-                    onTogglePlay={() => setReplayPlaying((p) => !p)}
-                    onChangeSpeed={setReplaySpeed}
-                    onExitReplay={exitReplay}
-                    onSimulateBuy={handleReplaySimulateBuy}
-                    onClosePosition={handleReplayClosePosition}
-                    onLogClosedToWallet={handleLogReplayToWallet}
-                    onDismissClosedResult={() => setReplayClosedResult(null)}
-                  />
+                  <ErrorBoundary label="Bar Replay Controls" minHeightClass="min-h-[84px]">
+                    <Suspense
+                      fallback={
+                        <LazyPanelSkeleton label="Loading Replay controls…" heightClass="min-h-[84px]" />
+                      }
+                    >
+                      <BarReplayControls
+                        currency={currencyKey}
+                        currentIndex={replayIndex}
+                        totalBars={series.candles.length}
+                        edgeBar={replayEdgeBar}
+                        isPlaying={replayPlaying}
+                        speed={replaySpeed}
+                        isPickingCutoff={isPickingReplayCutoff}
+                        openPosition={replayOpenPos}
+                        closedResult={replayClosedResult}
+                        onTogglePickCutoff={() => setIsPickingReplayCutoff((v) => !v)}
+                        onRandomBlindDate={startRandomBlindDate}
+                        onStepBack={stepReplayBack}
+                        onStepNext={stepReplayForward}
+                        onTogglePlay={() => setReplayPlaying((p) => !p)}
+                        onChangeSpeed={setReplaySpeed}
+                        onExitReplay={exitReplay}
+                        onSimulateBuy={handleReplaySimulateBuy}
+                        onClosePosition={handleReplayClosePosition}
+                        onLogClosedToWallet={handleLogReplayToWallet}
+                        onDismissClosedResult={() => setReplayClosedResult(null)}
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 )}
               </section>
 
@@ -1760,98 +1868,106 @@ export default function App() {
 
                 {/* Scrollable Inspector Body */}
                 <div className="flex-1 overflow-y-auto p-4">
-                  {activeTab === 'wallet' && series && executionBar ? (
-                    <PracticeWallet
-                      symbol={series.symbol}
-                      displaySymbol={series.displaySymbol || series.symbol}
-                      displayName={series.displayName || series.displaySymbol || series.symbol}
-                      assetType={series.assetType}
-                      currency={currencyKey}
-                      interval={series.interval}
-                      asOfDate={seriesAsOfIso}
-                      isDelayed30d={isIndian}
-                      executionBar={executionBar}
-                      selectedCandle={selectedCandle}
-                      isReplayActive={isBlindReplayActive}
-                      wallet={wallet}
-                      onOpenPosition={handleWalletOpenPosition}
-                      onClosePosition={handleWalletClosePosition}
-                      onResetWallet={handleWalletReset}
-                      onSelectSymbol={handleSelectSymbol}
-                    />
-                  ) : selectedCandle && series ? (
-                    activeTab === 'xray' ? (
-                      <CandleXRay
-                        symbol={series.symbol}
-                        displaySymbol={series.displaySymbol || series.symbol}
-                        displayName={series.displayName}
-                        assetType={series.assetType}
-                        candle={selectedCandle}
-                        isLatestBar={latestDisplayedTime === selectedCandle.time}
-                        interval={series.interval}
-                        currency={series.currency}
-                        anomalies={anomalies}
-                        onSelectCandle={handleSelectCandle}
-                        onOpenSimulator={() => {
-                          setActiveTab('whatif')
-                          setShowWhatIfLine(true)
-                        }}
-                      />
-                    ) : isBlindReplayActive ? (
-                      <div className="rounded-[18px] bg-white/[0.03] border border-white/[0.07] p-5 text-center space-y-3">
-                        <EyeOff
-                          className="w-5 h-5 text-amber-400 mx-auto"
-                          strokeWidth={1.75}
+                  <ErrorBoundary label="Inspector panel" minHeightClass="min-h-[260px]">
+                    <Suspense
+                      fallback={
+                        <LazyPanelSkeleton label="Loading panel…" heightClass="min-h-[260px]" />
+                      }
+                    >
+                      {activeTab === 'wallet' && series && executionBar ? (
+                        <PracticeWallet
+                          symbol={series.symbol}
+                          displaySymbol={series.displaySymbol || series.symbol}
+                          displayName={series.displayName || series.displaySymbol || series.symbol}
+                          assetType={series.assetType}
+                          currency={currencyKey}
+                          interval={series.interval}
+                          asOfDate={seriesAsOfIso}
+                          isDelayed30d={isIndian}
+                          executionBar={executionBar}
+                          selectedCandle={selectedCandle}
+                          isReplayActive={isBlindReplayActive}
+                          wallet={wallet}
+                          onOpenPosition={handleWalletOpenPosition}
+                          onClosePosition={handleWalletClosePosition}
+                          onResetWallet={handleWalletReset}
+                          onSelectSymbol={handleSelectSymbol}
                         />
-                        <p className="font-display text-sm font-bold text-white">
-                          What-If is paused during Practice Replay
-                        </p>
-                        <p className="text-xs text-[#94A3B8] leading-relaxed">
-                          Future prices stay hidden while replaying so there are no spoilers. Use
-                          the Buy button under the chart or switch to Play Money.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={exitReplay}
-                          className="px-4 h-8 rounded-full bg-white text-[#070B14] text-xs font-semibold hover:bg-slate-100 transition-colors"
-                        >
-                          Exit Replay
-                        </button>
-                      </div>
-                    ) : (
-                      <WhatIfSimulator
-                        symbol={series.symbol}
-                        interval={series.interval}
-                        activeRange={series.range ?? activeRange}
-                        currency={series.currency}
-                        asOfDate={seriesAsOfIso}
-                        isDelayed30d={isIndian}
-                        entryCandle={selectedCandle}
-                        amountInput={whatIfAmountInput}
-                        onAmountInputChange={setWhatIfAmountInput}
-                        showPriceLine={showWhatIfLine}
-                        onTogglePriceLine={setShowWhatIfLine}
-                      />
-                    )
-                  ) : (
-                    <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4">
-                      <Sparkles
-                        className="w-5 h-5 text-[#64748B] mb-2.5"
-                        strokeWidth={1.75}
-                      />
-                      <p className="text-sm font-medium text-[#CBD5E1]">
-                        {loading
-                          ? 'Reading price history…'
-                          : error
-                            ? 'Pick an asset to inspect'
-                            : 'Click any bar on the chart'}
-                      </p>
-                      <p className="text-xs text-[#64748B] mt-1 leading-relaxed">
-                        See who controlled that move, related news headlines, or test a zero-risk
-                        What-If trade.
-                      </p>
-                    </div>
-                  )}
+                      ) : selectedCandle && series ? (
+                        activeTab === 'xray' ? (
+                          <CandleXRay
+                            symbol={series.symbol}
+                            displaySymbol={series.displaySymbol || series.symbol}
+                            displayName={series.displayName}
+                            assetType={series.assetType}
+                            candle={selectedCandle}
+                            isLatestBar={latestDisplayedTime === selectedCandle.time}
+                            interval={series.interval}
+                            currency={series.currency}
+                            anomalies={anomalies}
+                            onSelectCandle={handleSelectCandle}
+                            onOpenSimulator={() => {
+                              setActiveTab('whatif')
+                              setShowWhatIfLine(true)
+                            }}
+                          />
+                        ) : isBlindReplayActive ? (
+                          <div className="rounded-[18px] bg-white/[0.03] border border-white/[0.07] p-5 text-center space-y-3">
+                            <EyeOff
+                              className="w-5 h-5 text-amber-400 mx-auto"
+                              strokeWidth={1.75}
+                            />
+                            <p className="font-display text-sm font-bold text-white">
+                              What-If is paused during Practice Replay
+                            </p>
+                            <p className="text-xs text-[#94A3B8] leading-relaxed">
+                              Future prices stay hidden while replaying so there are no spoilers. Use
+                              the Buy button under the chart or switch to Play Money.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={exitReplay}
+                              className="px-4 h-8 rounded-full bg-white text-[#070B14] text-xs font-semibold hover:bg-slate-100 transition-colors"
+                            >
+                              Exit Replay
+                            </button>
+                          </div>
+                        ) : (
+                          <WhatIfSimulator
+                            symbol={series.symbol}
+                            interval={series.interval}
+                            activeRange={series.range ?? activeRange}
+                            currency={series.currency}
+                            asOfDate={seriesAsOfIso}
+                            isDelayed30d={isIndian}
+                            entryCandle={selectedCandle}
+                            amountInput={whatIfAmountInput}
+                            onAmountInputChange={setWhatIfAmountInput}
+                            showPriceLine={showWhatIfLine}
+                            onTogglePriceLine={setShowWhatIfLine}
+                          />
+                        )
+                      ) : (
+                        <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4">
+                          <Sparkles
+                            className="w-5 h-5 text-[#64748B] mb-2.5"
+                            strokeWidth={1.75}
+                          />
+                          <p className="text-sm font-medium text-[#CBD5E1]">
+                            {loading
+                              ? 'Reading price history…'
+                              : error
+                                ? 'Pick an asset to inspect'
+                                : 'Click any bar on the chart'}
+                          </p>
+                          <p className="text-xs text-[#64748B] mt-1 leading-relaxed">
+                            See who controlled that move, related news headlines, or test a zero-risk
+                            What-If trade.
+                          </p>
+                        </div>
+                      )}
+                    </Suspense>
+                  </ErrorBoundary>
                 </div>
               </aside>
             </main>
@@ -1881,12 +1997,23 @@ export default function App() {
                 </button>
               </section>
             ) : (
-              <CompanyDossier
-                symbol={series?.displaySymbol || symbolLabel}
-                dossier={dossier}
-                loading={dossierLoading}
-                error={dossierError}
-              />
+              <ErrorBoundary label="Company Dossier" minHeightClass="min-h-[180px]">
+                <Suspense
+                  fallback={
+                    <LazyPanelSkeleton
+                      label="Loading company snapshot…"
+                      heightClass="min-h-[180px]"
+                    />
+                  }
+                >
+                  <CompanyDossier
+                    symbol={series?.displaySymbol || symbolLabel}
+                    dossier={dossier}
+                    loading={dossierLoading}
+                    error={dossierError}
+                  />
+                </Suspense>
+              </ErrorBoundary>
             )}
           </div>
         </div>
@@ -1894,8 +2021,14 @@ export default function App() {
 
       <Footer />
 
-      {/* Optional ID + Password Profile Modal */}
-      <ProfileModal />
+      {/* Optional ID + Password Profile Modal (lazy-loaded only when opened) */}
+      {profileModalOpen && (
+        <ErrorBoundary label="Profile dialog" minHeightClass="min-h-[160px]">
+          <Suspense fallback={null}>
+            <ProfileModal />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </div>
   )
 }

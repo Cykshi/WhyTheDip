@@ -10,10 +10,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
@@ -24,7 +25,6 @@ from cache import get_cached, get_namespace_cached, set_namespace_cached
 from market_data import (
     BINANCE_SPOT_ENDPOINTS,
     DEXSCREENER_TO_GECKO_CHAIN,
-    SEBI_LAG_DAYS,
     SEBI_LAG_NOTE,
     detect_symbol_meta,
     fetch_dexscreener_pair,
@@ -36,10 +36,13 @@ from market_data import (
     pretty_dex,
     pretty_network,
 )
+
+logger = logging.getLogger(__name__)
 from market_provider import (
     CIRCUIT_BREAKERS,
     apply_india_30d_lag,
     fetch_candles_reliable,
+    get_india_30d_cutoff_ts,
     run_yfinance_bounded,
 )
 
@@ -143,8 +146,7 @@ def _compute_card_stats_from_df(
 
     # CRITICAL SEBI 30-day educational lag compliance for Indian (.NS / .BO) stocks
     if apply_sebi_lag:
-        cutoff_dt = datetime.now(timezone.utc) - timedelta(days=SEBI_LAG_DAYS)
-        cutoff_ts = int(cutoff_dt.timestamp())
+        cutoff_ts = get_india_30d_cutoff_ts()
         clean = clean[clean.index.map(lambda ts: int(ts.timestamp()) <= cutoff_ts)]
         if clean.empty:
             return None
@@ -338,7 +340,8 @@ def _fetch_batched_equities(
                     currency=currency,
                     apply_sebi_lag=apply_sebi_lag,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("home_feed: fallback candle fetch failed for %s: %s", sym, type(exc).__name__)
                 card = None
         if card:
             cards.append(card)
@@ -367,7 +370,8 @@ def _fetch_binance_daily_series_light(sym: str) -> list[dict[str, Any]]:
                             }
                             for r in rows
                         ]
-            except Exception:
+            except Exception as exc:
+                logger.debug("home_feed: binance daily klines mirror failed for %s: %s", binance_symbol, type(exc).__name__)
                 continue
     return []
 
@@ -410,7 +414,8 @@ def _fetch_home_crypto() -> list[dict[str, Any]]:
         for sym, fut in futs.items():
             try:
                 daily_by_sym[sym] = fut.result(timeout=8.0)
-            except Exception:
+            except Exception as exc:
+                logger.warning("home_feed: crypto daily series timed out/failed for %s: %s", sym, type(exc).__name__)
                 daily_by_sym[sym] = []
 
     cards: list[dict[str, Any]] = []
@@ -543,7 +548,8 @@ def _fetch_trending_dex() -> list[dict[str, Any]]:
                         rows = resp.json()
                         if isinstance(rows, list):
                             hydrated_pairs.extend(rows)
-                except Exception:
+                except Exception as exc:
+                    logger.warning("home_feed: dexscreener token-pairs batch failed for %s: %s", chain_id, type(exc).__name__)
                     continue
         ds_breaker.record_success()
     except Exception as exc:
@@ -742,7 +748,8 @@ def _fetch_all_home_equities() -> tuple[list[dict[str, Any]], list[dict[str, Any
                     currency="$",
                     apply_sebi_lag=False,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("home_feed: US fallback card fetch failed for %s: %s", sym, type(exc).__name__)
                 card = None
         if card:
             us_cards.append(card)
@@ -771,7 +778,8 @@ def _fetch_all_home_equities() -> tuple[list[dict[str, Any]], list[dict[str, Any
                     currency="₹",
                     apply_sebi_lag=True,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("home_feed: India fallback card fetch failed for %s: %s", sym, type(exc).__name__)
                 card = None
         if card:
             in_cards.append(card)
@@ -795,19 +803,22 @@ def get_home_feed() -> dict[str, Any]:
     def _safe_equities() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         try:
             return _fetch_all_home_equities()
-        except Exception:
+        except Exception as exc:
+            logger.warning("home_feed: equities group fetch failed: %s", type(exc).__name__)
             return [], []
 
     def _safe_crypto() -> list[dict[str, Any]]:
         try:
             return _fetch_home_crypto()
-        except Exception:
+        except Exception as exc:
+            logger.warning("home_feed: crypto group fetch failed: %s", type(exc).__name__)
             return []
 
     def _safe_dex() -> list[dict[str, Any]]:
         try:
             return _fetch_trending_dex()
-        except Exception:
+        except Exception as exc:
+            logger.warning("home_feed: trending DEX group fetch failed: %s", type(exc).__name__)
             return []
 
     with ThreadPoolExecutor(max_workers=3) as executor:
@@ -960,7 +971,8 @@ def get_batch_quotes(symbols: list[str]) -> list[dict[str, Any]]:
             }
             set_namespace_cached("quotes", sym, card)
             results_by_sym[sym] = card
-        except Exception:
+        except Exception as exc:
+            logger.warning("home_feed: DEX quote fetch failed for %s: %s", sym, type(exc).__name__)
             continue
 
     # 3b. Crypto symbols via Binance
@@ -993,7 +1005,8 @@ def get_batch_quotes(symbols: list[str]) -> list[dict[str, Any]]:
             }
             set_namespace_cached("quotes", sym, card)
             results_by_sym[sym] = card
-        except Exception:
+        except Exception as exc:
+            logger.warning("home_feed: crypto quote fetch failed for %s: %s", sym, type(exc).__name__)
             continue
 
     # 3c. US stocks batched via yfinance
@@ -1005,8 +1018,8 @@ def get_batch_quotes(symbols: list[str]) -> list[dict[str, Any]]:
             ):
                 set_namespace_cached("quotes", card["symbol"], card)
                 results_by_sym[card["symbol"]] = card
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("home_feed: US batch quotes failed: %s", type(exc).__name__)
 
     # 3d. Indian stocks batched via yfinance with strict 30-day SEBI lag
     if in_missing:
@@ -1017,8 +1030,8 @@ def get_batch_quotes(symbols: list[str]) -> list[dict[str, Any]]:
             ):
                 set_namespace_cached("quotes", card["symbol"], card)
                 results_by_sym[card["symbol"]] = card
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("home_feed: India batch quotes failed: %s", type(exc).__name__)
 
     # 4. Stale SQLite fallback for any symbol whose live fetch failed
     for sym in cleaned:

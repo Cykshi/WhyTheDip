@@ -9,12 +9,15 @@ Fetch chain:
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 from cache import get_namespace_cached, set_namespace_cached
+
+logger = logging.getLogger(__name__)
 
 FX_NAMESPACE = "fx"
 FX_CACHE_KEY = "usd_latest"
@@ -140,8 +143,8 @@ def get_fx_rates() -> dict[str, Any]:
                 rates.update(ff_rates)
                 updated_at = ff_date or updated_at
                 source = "frankfurter"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("fx_rates: frankfurter fetch failed: %s", type(exc).__name__)
 
         # 2. Fallback / Supplement: ExchangeRate-API if Frankfurter failed or missed codes (e.g., AED)
         missing = [code for code in SUPPORTED_QUOTES if code not in rates]
@@ -158,8 +161,8 @@ def get_fx_rates() -> dict[str, Any]:
                     updated_at = updated_at or er_date
                     if source is None:
                         source = "open-er-api"
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("fx_rates: open-er-api fallback failed: %s", type(exc).__name__)
 
     # If we obtained real rates from at least one upstream source
     if source is not None and len(rates) > 1:

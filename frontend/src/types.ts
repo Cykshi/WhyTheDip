@@ -165,6 +165,8 @@ export interface CatalystResponse {
   event: CatalystCorporateEvent | null
   benchmarkContext: CatalystBenchmarkContext | null
   headlines: CatalystHeadline[]
+  newsDegraded?: boolean
+  newsStatus?: string
   tier?: 'technical' | 'earnings' | 'news' | 'no_news'
   contextBadge?: string
   benchmarkSymbol?: string | null
@@ -215,12 +217,18 @@ export interface DossierResponse {
   aiPolished: boolean
   cached: boolean
   fetchedAt: number
+  isDelayed30d?: boolean
+  asOfDate?: string | null
+  valuationLagNote?: string | null
+  stale?: boolean
+  staleFallback?: boolean
   present: {
     summary: string
     sector: string
     industry: string
     marketCap: number | null
     marketCapFormatted: string
+    valuationLagNote?: string | null
     currency: string
     nextEarningsDate: string | null
     vitals: DossierVital[]

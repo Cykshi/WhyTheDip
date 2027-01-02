@@ -23,6 +23,36 @@ export const DEFAULT_ENDLESS_STATS: EndlessStats = {
 }
 
 export type TestScoresMap = Record<string, ModuleScoreRecord>
+export type TestScoresSyncPayload = Record<string, ModuleScoreRecord | EndlessStats>
+
+function normalizeEndlessCandidate(raw: unknown): EndlessStats | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const e = raw as Partial<EndlessStats>
+  const hasAnyMetric =
+    typeof e.bestStreak === 'number' ||
+    typeof e.currentStreak === 'number' ||
+    typeof e.totalPlayed === 'number' ||
+    typeof e.totalCorrect === 'number'
+  if (!hasAnyMetric) return null
+  return {
+    bestStreak:
+      typeof e.bestStreak === 'number' && Number.isFinite(e.bestStreak)
+        ? Math.max(0, Math.floor(e.bestStreak))
+        : 0,
+    currentStreak:
+      typeof e.currentStreak === 'number' && Number.isFinite(e.currentStreak)
+        ? Math.max(0, Math.floor(e.currentStreak))
+        : 0,
+    totalPlayed:
+      typeof e.totalPlayed === 'number' && Number.isFinite(e.totalPlayed)
+        ? Math.max(0, Math.floor(e.totalPlayed))
+        : 0,
+    totalCorrect:
+      typeof e.totalCorrect === 'number' && Number.isFinite(e.totalCorrect)
+        ? Math.max(0, Math.floor(e.totalCorrect))
+        : 0,
+  }
+}
 
 function readRawStorageObject(): Record<string, unknown> {
   try {
@@ -71,6 +101,48 @@ export function saveTestScores(scores: TestScoresMap): void {
     next.endless = raw.endless
   }
   writeRawStorageObject(next)
+}
+
+export function loadTestScoresSyncPayload(): TestScoresSyncPayload {
+  const raw = readRawStorageObject()
+  const out: TestScoresSyncPayload = { ...loadTestScores() }
+  const endless = normalizeEndlessCandidate(raw.endless)
+  if (endless) {
+    out.endless = endless
+  }
+  return out
+}
+
+export function hydrateTestScoresPayload(remote: Record<string, unknown>): void {
+  const existingRaw = readRawStorageObject()
+  const localEndless = normalizeEndlessCandidate(existingRaw.endless)
+
+  const merged: Record<string, unknown> = {}
+  for (const [key, val] of Object.entries(remote)) {
+    if (key === 'endless') continue
+    if (
+      val &&
+      typeof val === 'object' &&
+      typeof (val as ModuleScoreRecord).bestScore === 'number' &&
+      typeof (val as ModuleScoreRecord).total === 'number'
+    ) {
+      merged[key] = val
+    }
+  }
+
+  const remoteEndless = normalizeEndlessCandidate(remote.endless)
+  if (remoteEndless) {
+    merged.endless = remoteEndless
+  } else if (localEndless) {
+    // Legacy remote profile without `endless`: preserve local Endless streaks instead of wiping them
+    merged.endless = localEndless
+  }
+
+  try {
+    window.localStorage.setItem(TEST_SCORES_STORAGE_KEY, JSON.stringify(merged))
+  } catch {
+    // ignore quota errors
+  }
 }
 
 export function loadEndlessStats(): EndlessStats {

@@ -2,6 +2,7 @@ import { memo, useState } from 'react'
 import {
   Activity,
   Calendar,
+  Clock,
   History,
   Loader2,
   Sparkles,
@@ -53,7 +54,9 @@ function friendlyVitalLabel(vital: DossierVital): string {
   if (vital.id === 'growth') return 'Sales Growth'
   if (vital.id === 'profitability') return 'Profit Margin'
   if (vital.id === 'debt') return 'Debt Level'
-  if (vital.id === 'valuation') return 'Price vs Profit (P/E)'
+  if (vital.id === 'valuation') {
+    return vital.value === '30d lag' ? 'Live Valuation (Hidden)' : 'Price vs Profit (P/E)'
+  }
   if (vital.id === 'volume24h') return '24h Trading Volume'
   if (vital.id === 'liquidity') return 'Pool Liquidity'
   if (vital.id === 'volatility30d') return '30-Day Price Swings'
@@ -69,6 +72,13 @@ function HealthCard({
   displayValue: string
 }) {
   const [open, setOpen] = useState(false)
+  const isLagHidden = vital.value === '30d lag'
+  const safeDisplayValue =
+    !displayValue || displayValue === 'null' || displayValue === 'undefined' || displayValue.includes('NaN')
+      ? isLagHidden
+        ? '30d lag'
+        : '—'
+      : displayValue
 
   return (
     <div
@@ -83,14 +93,20 @@ function HealthCard({
         <span className="text-xs font-medium text-[#94A3B8]">
           {friendlyVitalLabel(vital)}
         </span>
-        <span
-          className={`w-2.5 h-2.5 rounded-full shrink-0 ${vitalDotClass(vital.status)}`}
-          title={vitalStatusHint(vital.status)}
-        />
+        {isLagHidden ? (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/12 border border-amber-400/25 text-amber-200 shrink-0">
+            30d lag
+          </span>
+        ) : (
+          <span
+            className={`w-2.5 h-2.5 rounded-full shrink-0 ${vitalDotClass(vital.status)}`}
+            title={vitalStatusHint(vital.status)}
+          />
+        )}
       </div>
 
       <p className="font-display text-2xl font-bold text-white tracking-[-0.03em] tabular-nums">
-        {displayValue}
+        {safeDisplayValue}
       </p>
 
       <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
@@ -101,7 +117,7 @@ function HealthCard({
       </div>
 
       <p className="text-[11px] text-[#64748B] truncate">
-        {vitalStatusHint(vital.status)} · Hover to learn
+        {isLagHidden ? 'Hidden for 30d lag' : vitalStatusHint(vital.status)} · Hover to learn
       </p>
 
       {open && (
@@ -149,9 +165,11 @@ export const CompanyDossier = memo(function CompanyDossier({
           {dossier && (
             <span className="text-xs text-[#94A3B8] hidden sm:inline truncate tabular-nums">
               {dossier.present.sector} ·{' '}
-              {dossier.present.marketCap && dossier.present.marketCap > 0
-                ? formatMoney(dossier.present.marketCap, dossier.currency, { compact: true })
-                : formatCompactMoneyString(dossier.present.marketCapFormatted, dossier.currency)}
+              {dossier.isDelayed30d || dossier.present.marketCapFormatted === '30d lag'
+                ? '30d lag'
+                : dossier.present.marketCap && dossier.present.marketCap > 0
+                  ? formatMoney(dossier.present.marketCap, dossier.currency, { compact: true })
+                  : formatCompactMoneyString(dossier.present.marketCapFormatted, dossier.currency)}
             </span>
           )}
           {dossier?.present.nextEarningsDate && (
@@ -200,13 +218,26 @@ export const CompanyDossier = memo(function CompanyDossier({
         <div className="py-10 px-5 text-center text-xs text-[#94A3B8]">{error}</div>
       ) : !dossier ? null : tab === 'present' ? (
         <div className="p-5 space-y-5">
+          {(dossier.valuationLagNote || dossier.present.valuationLagNote) && (
+            <div className="rounded-[14px] bg-amber-500/[0.07] border border-amber-400/20 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-amber-100/90 leading-relaxed">
+              <Clock className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" strokeWidth={1.75} />
+              <span>{dossier.valuationLagNote || dossier.present.valuationLagNote}</span>
+            </div>
+          )}
+
           {/* 4 Visual Health Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             {dossier.present.vitals.map((v) => (
               <HealthCard
                 key={v.id}
                 vital={v}
-                displayValue={formatCompactMoneyString(v.value, dossier.currency)}
+                displayValue={
+                  !v.value
+                    ? '—'
+                    : v.value === '30d lag'
+                      ? '30d lag'
+                      : formatCompactMoneyString(v.value, dossier.currency)
+                }
               />
             ))}
           </div>
@@ -263,7 +294,10 @@ export const CompanyDossier = memo(function CompanyDossier({
                     Low {formatMoney(dossier.past.low52w, dossier.currency)}
                   </span>
                   <span className="text-white font-semibold">
-                    Now {formatMoney(dossier.past.currentPrice, dossier.currency)}
+                    {dossier.isDelayed30d && dossier.asOfDate
+                      ? `As of ${formatIsoDate(dossier.asOfDate)}`
+                      : 'Now'}{' '}
+                    {formatMoney(dossier.past.currentPrice, dossier.currency)}
                   </span>
                   <span className="text-emerald-300">
                     High {formatMoney(dossier.past.high52w, dossier.currency)}

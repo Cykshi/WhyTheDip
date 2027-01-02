@@ -23,8 +23,13 @@ if str(BACKEND_DIR) not in sys.path:
 import cache  # noqa: E402
 import catalyst  # noqa: E402
 import db_config  # noqa: E402
+import dossier  # noqa: E402
 import main as app_main  # noqa: E402
 import market_provider  # noqa: E402
+import profiles  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 
 class TestIndiaLagCompliance(unittest.TestCase):
@@ -375,6 +380,464 @@ class TestStorageWalAndDataDir(unittest.TestCase):
             create=False,
         )
         self.assertEqual(override_dir, Path(r"D:\CustomData\WhyTheDip"))
+
+
+class TestSecuritySessionAndCors(unittest.TestCase):
+    """6. Session token hashing, password-change rotation, sanitized benchmark errors & strict CORS."""
+
+    def test_session_tokens_stored_hashed_and_logout_deletes_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "profiles_test.db"
+            orig_db = profiles.DB_PATH
+            orig_migrated = db_config._MIGRATED_ONCE
+            try:
+                profiles.DB_PATH = tmp_db
+                db_config._MIGRATED_ONCE = True
+                profiles.init_profiles_db()
+
+                reg = profiles.register_user("sec_tester", "initialPass123", client_ip="127.0.0.1")
+                raw_token = reg["token"]
+                self.assertFalse(raw_token.startswith("sha256$"))
+
+                # DB must store sha256$ digest, never the raw token
+                with db_config.open_sqlite(tmp_db) as conn:
+                    rows = conn.execute("SELECT token FROM sessions").fetchall()
+                self.assertEqual(len(rows), 1)
+                stored_digest = str(rows[0][0])
+                self.assertTrue(stored_digest.startswith("sha256$"))
+                self.assertNotEqual(stored_digest, raw_token)
+                self.assertEqual(stored_digest, profiles._hash_session_token(raw_token))
+
+                # Raw token authenticates cleanly; passing the stored DB digest directly fails
+                me = profiles.get_profile_by_token(raw_token)
+                self.assertEqual(me["user"]["username"], "sec_tester")
+
+                with self.assertRaises(profiles.ProfileError) as ctx_digest:
+                    profiles.get_profile_by_token(stored_digest)
+                self.assertEqual(ctx_digest.exception.status_code, 401)
+
+                # Logout deletes the hashed session row
+                profiles.logout_session(raw_token)
+                with db_config.open_sqlite(tmp_db) as conn:
+                    remaining = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+                self.assertEqual(remaining, 0)
+
+                with self.assertRaises(profiles.ProfileError) as ctx_after:
+                    profiles.get_profile_by_token(raw_token)
+                self.assertEqual(ctx_after.exception.status_code, 401)
+            finally:
+                profiles.DB_PATH = orig_db
+                db_config._MIGRATED_ONCE = orig_migrated
+
+    def test_change_password_revokes_all_sessions_and_rotates_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "profiles_rotate.db"
+            orig_db = profiles.DB_PATH
+            orig_migrated = db_config._MIGRATED_ONCE
+            try:
+                profiles.DB_PATH = tmp_db
+                db_config._MIGRATED_ONCE = True
+                profiles.init_profiles_db()
+
+                reg = profiles.register_user("rotate_user", "oldPassword1", client_ip="127.0.0.1")
+                token_device_a = reg["token"]
+                login_b = profiles.login_user("rotate_user", "oldPassword1", client_ip="127.0.0.2")
+                token_device_b = login_b["token"]
+                self.assertNotEqual(token_device_a, token_device_b)
+
+                # Both sessions valid before password change
+                self.assertEqual(profiles.get_profile_by_token(token_device_a)["user"]["username"], "rotate_user")
+                self.assertEqual(profiles.get_profile_by_token(token_device_b)["user"]["username"], "rotate_user")
+
+                res = profiles.change_password(token_device_a, "oldPassword1", "newStrongPass2")
+                self.assertTrue(res["ok"])
+                rotated_token = res.get("token")
+                self.assertIsInstance(rotated_token, str)
+                assert isinstance(rotated_token, str)
+                self.assertNotEqual(rotated_token, token_device_a)
+                self.assertNotEqual(rotated_token, token_device_b)
+
+                # Old current token AND second-device token must both be revoked
+                for revoked in (token_device_a, token_device_b):
+                    with self.assertRaises(profiles.ProfileError) as ctx:
+                        profiles.get_profile_by_token(revoked)
+                    self.assertEqual(ctx.exception.status_code, 401)
+
+                # Rotated token authenticates cleanly and only 1 hashed row exists in DB
+                self.assertEqual(profiles.get_profile_by_token(rotated_token)["user"]["username"], "rotate_user")
+                with db_config.open_sqlite(tmp_db) as conn:
+                    rows = conn.execute("SELECT token FROM sessions").fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0][0], profiles._hash_session_token(rotated_token))
+            finally:
+                profiles.DB_PATH = orig_db
+                db_config._MIGRATED_ONCE = orig_migrated
+
+    def test_benchmark_error_is_sanitized_without_leaking_exception(self) -> None:
+        with mock.patch.object(
+            app_main,
+            "fetch_benchmark_points_reliable",
+            side_effect=RuntimeError("secret-upstream-detail"),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                app_main.api_benchmark(symbol="NVDA", interval="1d", benchmark=None)
+        self.assertIn(ctx.exception.status_code, (502, 503))
+        self.assertNotIn("secret-upstream-detail", str(ctx.exception.detail))
+        self.assertIn("temporarily unavailable", str(ctx.exception.detail).lower())
+
+    def test_cors_helper_rejects_arbitrary_vercel_origin_with_credentials(self) -> None:
+        cfg = app_main.build_cors_config({"CORS_ORIGINS": "https://whythedip.example.com"})
+        self.assertTrue(cfg["allow_credentials"])
+        self.assertNotIn("allow_origin_regex", cfg)
+        self.assertIn("Retry-After", cfg["expose_headers"])
+
+        mw = CORSMiddleware(app=lambda *a, **k: None, **cfg)
+        self.assertTrue(mw.is_allowed_origin("https://whythedip.example.com"))
+        self.assertFalse(mw.is_allowed_origin("https://attacker-app.vercel.app"))
+
+        # Legacy ALLOWED_ORIGINS fallback still works without enabling broad *.vercel.app regex
+        legacy_cfg = app_main.build_cors_config({"ALLOWED_ORIGINS": "http://localhost:5173"})
+        mw_legacy = CORSMiddleware(app=lambda *a, **k: None, **legacy_cfg)
+        self.assertTrue(mw_legacy.is_allowed_origin("http://localhost:5173"))
+        self.assertFalse(mw_legacy.is_allowed_origin("https://attacker-app.vercel.app"))
+
+        # Unset env defaults to strict localhost list (no wildcard, no *.vercel.app)
+        default_cfg = app_main.build_cors_config({})
+        mw_default = CORSMiddleware(app=lambda *a, **k: None, **default_cfg)
+        self.assertTrue(mw_default.is_allowed_origin("http://127.0.0.1:5173"))
+        self.assertFalse(mw_default.is_allowed_origin("https://attacker-app.vercel.app"))
+
+
+class TestHttpOnlyCookieAndCsrf(unittest.TestCase):
+    """7. HttpOnly cookie session transport, CSRF header/origin enforcement & cookie rotation."""
+
+    def test_register_login_sync_password_rotation_and_logout_via_cookie(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "profiles_cookie.db"
+            orig_db = profiles.DB_PATH
+            orig_migrated = db_config._MIGRATED_ONCE
+            try:
+                profiles.DB_PATH = tmp_db
+                db_config._MIGRATED_ONCE = True
+                profiles.init_profiles_db()
+
+                client_a = TestClient(app_main.app, base_url="http://127.0.0.1:8000")
+                client_b = TestClient(app_main.app, base_url="http://127.0.0.1:8000")
+
+                # 1. Register sets HttpOnly; Path=/api; SameSite=lax cookie and omits raw token from JSON
+                reg_resp = client_a.post(
+                    "/api/profile/register",
+                    json={"username": "cookie_user", "password": "secretPassword1"},
+                    headers={"Origin": "http://127.0.0.1:5173"},
+                )
+                self.assertEqual(reg_resp.status_code, 200, reg_resp.text)
+                reg_json = reg_resp.json()
+                self.assertNotIn("token", reg_json)
+                self.assertEqual(reg_json["user"]["username"], "cookie_user")
+
+                reg_set_cookie = reg_resp.headers.get("set-cookie", "")
+                self.assertIn("whythedip_session=", reg_set_cookie)
+                self.assertIn("httponly", reg_set_cookie.lower())
+                self.assertIn("samesite=lax", reg_set_cookie.lower())
+                self.assertIn("path=/api", reg_set_cookie.lower())
+
+                # 2. Second device logs in via cookie; also omits raw token from JSON
+                login_resp = client_b.post(
+                    "/api/profile/login",
+                    json={"username": "cookie_user", "password": "secretPassword1"},
+                    headers={"Origin": "http://localhost:5173"},
+                )
+                self.assertEqual(login_resp.status_code, 200, login_resp.text)
+                self.assertNotIn("token", login_resp.json())
+                login_set_cookie = login_resp.headers.get("set-cookie", "")
+                self.assertIn("whythedip_session=", login_set_cookie)
+                self.assertIn("httponly", login_set_cookie.lower())
+                self.assertIn("samesite=lax", login_set_cookie.lower())
+                self.assertIn("path=/api", login_set_cookie.lower())
+
+                cookie_before = client_a.cookies.get("whythedip_session")
+                self.assertTrue(cookie_before)
+
+                # 3. GET /api/profile/me authenticates via HttpOnly cookie
+                me_resp = client_a.get("/api/profile/me")
+                self.assertEqual(me_resp.status_code, 200)
+                self.assertEqual(me_resp.json()["user"]["username"], "cookie_user")
+
+                # 4. CSRF protection on /api/profile/sync via cookie:
+                # 4a. Fails 403 without X-Requested-With
+                no_hdr = client_a.post(
+                    "/api/profile/sync",
+                    json={"preferences": {"currency": "INR"}},
+                    headers={"Origin": "http://127.0.0.1:5173"},
+                )
+                self.assertEqual(no_hdr.status_code, 403)
+
+                # 4b. Fails 403 with cross-site Origin even when X-Requested-With is set
+                evil_origin = client_a.post(
+                    "/api/profile/sync",
+                    json={"preferences": {"currency": "INR"}},
+                    headers={
+                        "Origin": "https://evil.example",
+                        "X-Requested-With": "WhyTheDip",
+                    },
+                )
+                self.assertEqual(evil_origin.status_code, 403)
+
+                # 4c. Succeeds with valid Origin + X-Requested-With: WhyTheDip
+                ok_sync = client_a.post(
+                    "/api/profile/sync",
+                    json={"preferences": {"currency": "INR"}},
+                    headers={
+                        "Origin": "http://127.0.0.1:5173",
+                        "X-Requested-With": "WhyTheDip",
+                    },
+                )
+                self.assertEqual(ok_sync.status_code, 200, ok_sync.text)
+                self.assertTrue(ok_sync.json()["ok"])
+
+                # 5. Password change rotates cookie & invalidates client_b's prior cookie session
+                pw_resp = client_a.post(
+                    "/api/profile/password",
+                    json={"currentPassword": "secretPassword1", "newPassword": "newSecretPassword2"},
+                    headers={
+                        "Origin": "http://127.0.0.1:5173",
+                        "X-Requested-With": "WhyTheDip",
+                    },
+                )
+                self.assertEqual(pw_resp.status_code, 200, pw_resp.text)
+                self.assertNotIn("token", pw_resp.json())
+                cookie_after = client_a.cookies.get("whythedip_session")
+                self.assertTrue(cookie_after)
+                self.assertNotEqual(cookie_after, cookie_before)
+
+                # client_a stays authenticated with rotated cookie; client_b is rejected 401
+                self.assertEqual(client_a.get("/api/profile/me").status_code, 200)
+                self.assertEqual(client_b.get("/api/profile/me").status_code, 401)
+
+                # 6. Logout clears cookie and deletes the hashed row from SQLite
+                logout_resp = client_a.post(
+                    "/api/profile/logout",
+                    headers={
+                        "Origin": "http://127.0.0.1:5173",
+                        "X-Requested-With": "WhyTheDip",
+                    },
+                )
+                self.assertEqual(logout_resp.status_code, 200)
+                logout_set_cookie = logout_resp.headers.get("set-cookie", "")
+                self.assertIn("whythedip_session=", logout_set_cookie)
+                self.assertIn("max-age=0", logout_set_cookie.lower())
+
+                with db_config.open_sqlite(tmp_db) as conn:
+                    remaining = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+                self.assertEqual(remaining, 0)
+                self.assertEqual(client_a.get("/api/profile/me").status_code, 401)
+            finally:
+                profiles.DB_PATH = orig_db
+                db_config._MIGRATED_ONCE = orig_migrated
+
+
+class TestDossierIndiaComplianceAndStaleFallback(unittest.TestCase):
+    """8. Dossier hides live Indian valuations/post-cutoff events, keeps US live, and supports stale fallback."""
+
+    @staticmethod
+    def _make_daily_bars(count_old: int, count_recent: int = 0) -> list[dict[str, float | int]]:
+        cutoff_dt = market_provider.get_india_30d_cutoff_dt()
+        bars: list[dict[str, float | int]] = []
+        # Older bars strictly <= cutoff
+        for i in range(count_old, 0, -1):
+            ts = int((cutoff_dt - timedelta(days=i)).timestamp())
+            p = 100.0 + (count_old - i) * 1.5
+            bars.append(
+                {"time": ts, "open": p, "high": p + 2.0, "low": p - 1.5, "close": p + 0.5, "volume": 10000.0}
+            )
+        # Recent bars newer than cutoff (inside 30-day window)
+        for j in range(1, count_recent + 1):
+            ts = int((cutoff_dt + timedelta(days=j)).timestamp())
+            p = 200.0 + j * 2.0
+            bars.append(
+                {"time": ts, "open": p, "high": p + 2.0, "low": p - 1.5, "close": p + 1.0, "volume": 12000.0}
+            )
+        return bars
+
+    def test_india_dossier_hides_live_valuations_and_post_cutoff_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "cache_dossier_in.db"
+            orig_db = cache.DB_PATH
+            orig_init = cache._TABLES_INITIALIZED
+            try:
+                cache.DB_PATH = tmp_db
+                cache._TABLES_INITIALIZED = False
+                cache.init_cache()
+
+                today_dt = datetime.now(timezone.utc)
+                fake_ticker = mock.MagicMock()
+                fake_ticker.info = {
+                    "sector": "Technology",
+                    "industry": "IT Services",
+                    "longBusinessSummary": "Tata Consultancy Services provides enterprise IT consulting worldwide.",
+                    "marketCap": 15_000_000_000_000,
+                    "trailingPE": 29.4,
+                    "forwardPE": 26.8,
+                    "targetMeanPrice": 4500.0,
+                    "revenueGrowth": 0.085,
+                    "profitMargins": 0.192,
+                    "debtToEquity": 8.5,
+                    "earningsTimestamp": int((today_dt + timedelta(days=5)).timestamp()),
+                }
+                fake_ticker.calendar = {
+                    "Earnings Date": [today_dt + timedelta(days=5)],
+                    "Ex-Dividend Date": today_dt - timedelta(days=10),
+                }
+
+                mixed_bars = self._make_daily_bars(count_old=10, count_recent=5)
+                with (
+                    mock.patch.object(
+                        dossier,
+                        "fetch_daily_history_for_analysis",
+                        return_value=(mixed_bars, {"symbol": "TCS.NS", "name": "TCS", "assetType": "IN", "currency": "₹"}),
+                    ),
+                    mock.patch.object(dossier.yf, "Ticker", return_value=fake_ticker),
+                ):
+                    res = dossier.get_company_dossier("TCS.NS")
+
+                self.assertTrue(res["isDelayed30d"])
+                self.assertTrue(res["isLagged"])
+                self.assertTrue(res["valuationLagNote"])
+                self.assertIsNone(res["present"]["marketCap"])
+                self.assertEqual(res["present"]["marketCapFormatted"], "30d lag")
+                self.assertIsNone(res["present"]["trailingPE"])
+                self.assertIsNone(res["present"]["forwardPE"])
+                self.assertIsNone(res["present"]["targetMeanPrice"])
+                self.assertIsNone(res["present"]["nextEarningsDate"])
+
+                # Qualitative profile fields preserved
+                self.assertEqual(res["present"]["sector"], "Technology")
+                self.assertIn("Tata Consultancy Services", res["present"]["summary"])
+
+                # Valuation vital card explicitly hidden for 30d lag
+                val_vital = next(v for v in res["present"]["vitals"] if v["id"] == "valuation")
+                self.assertEqual(val_vital["value"], "30d lag")
+                self.assertEqual(val_vital["label"], "Live Valuation (Hidden)")
+
+                # Post-cutoff events strictly excluded
+                cutoff_iso = market_provider.get_india_30d_cutoff_date()
+                for ev in res["catalysts"]["upcomingEvents"]:
+                    self.assertLessEqual(str(ev["date"])[:10], cutoff_iso)
+
+                # Past history strictly filtered to <= 30d cutoff (10 old bars kept, 5 recent dropped)
+                self.assertEqual(res["past"]["historyBars"], 10)
+            finally:
+                cache.DB_PATH = orig_db
+                cache._TABLES_INITIALIZED = orig_init
+
+    def test_us_dossier_live_valuations_and_stale_fallback_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "cache_dossier_us.db"
+            orig_db = cache.DB_PATH
+            orig_init = cache._TABLES_INITIALIZED
+            try:
+                cache.DB_PATH = tmp_db
+                cache._TABLES_INITIALIZED = False
+                cache.init_cache()
+
+                today_dt = datetime.now(timezone.utc)
+                fake_ticker = mock.MagicMock()
+                fake_ticker.info = {
+                    "sector": "Technology",
+                    "industry": "Semiconductors",
+                    "longBusinessSummary": "NVIDIA designs GPUs and AI compute platforms.",
+                    "marketCap": 3_200_000_000_000,
+                    "trailingPE": 52.3,
+                    "forwardPE": 34.1,
+                    "targetMeanPrice": 175.0,
+                    "revenueGrowth": 0.94,
+                    "profitMargins": 0.55,
+                    "debtToEquity": 14.0,
+                    "earningsTimestamp": int((today_dt + timedelta(days=12)).timestamp()),
+                }
+                fake_ticker.calendar = {"Earnings Date": [today_dt + timedelta(days=12)]}
+
+                us_bars = self._make_daily_bars(count_old=10, count_recent=5)
+                with (
+                    mock.patch.object(
+                        dossier,
+                        "fetch_daily_history_for_analysis",
+                        return_value=(us_bars, {"symbol": "NVDA", "name": "NVIDIA Corp.", "assetType": "US", "currency": "$"}),
+                    ),
+                    mock.patch.object(dossier.yf, "Ticker", return_value=fake_ticker),
+                ):
+                    live_res = dossier.get_company_dossier("NVDA")
+
+                self.assertFalse(live_res["isDelayed30d"])
+                self.assertIsNone(live_res["valuationLagNote"])
+                self.assertEqual(live_res["present"]["marketCap"], 3_200_000_000_000.0)
+                self.assertEqual(live_res["present"]["trailingPE"], 52.3)
+                self.assertEqual(live_res["present"]["forwardPE"], 34.1)
+                self.assertEqual(live_res["present"]["targetMeanPrice"], 175.0)
+                val_vital = next(v for v in live_res["present"]["vitals"] if v["id"] == "valuation")
+                self.assertEqual(val_vital["value"], "52.3×")
+
+                # Expire cache TTL (>24h), then force upstream failure -> MUST return stale fallback
+                with db_config.open_sqlite(tmp_db) as conn:
+                    conn.execute(
+                        "UPDATE kv_cache SET fetched_at = ? WHERE namespace = 'dossier'",
+                        (time.time() - 999999,),
+                    )
+                    conn.commit()
+
+                failing_ticker = mock.MagicMock()
+                type(failing_ticker).info = mock.PropertyMock(side_effect=RuntimeError("yf down"))
+                with (
+                    mock.patch.object(
+                        dossier,
+                        "fetch_daily_history_for_analysis",
+                        side_effect=RuntimeError("history down"),
+                    ),
+                    mock.patch.object(dossier.yf, "Ticker", return_value=failing_ticker),
+                ):
+                    stale_res = dossier.get_company_dossier("NVDA")
+
+                self.assertTrue(stale_res["cached"])
+                self.assertTrue(stale_res["stale"])
+                self.assertTrue(stale_res["staleFallback"])
+                self.assertEqual(stale_res["present"]["marketCap"], 3_200_000_000_000.0)
+            finally:
+                cache.DB_PATH = orig_db
+                cache._TABLES_INITIALIZED = orig_init
+
+    def test_catalyst_rss_parser_skips_malformed_dates_and_unsafe_urls(self) -> None:
+        from datetime import date as date_cls
+
+        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>NVIDIA launches new AI cluster - Reuters</title>
+            <link>https://reuters.com/nvda-ai-cluster</link>
+            <pubDate>Wed, 25 Nov 2026 14:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title>NVIDIA bad date item</title>
+            <link>https://example.com/bad-date</link>
+            <pubDate>not-a-valid-rfc2822-date</pubDate>
+          </item>
+          <item>
+            <title>NVIDIA unsafe link item</title>
+            <link>javascript:alert(1)</link>
+            <pubDate>Wed, 25 Nov 2026 14:00:00 GMT</pubDate>
+          </item>
+        </channel></rss>"""
+
+        parsed = catalyst._parse_rss_items(
+            rss_xml,
+            target_date=date_cls(2026, 11, 25),
+            is_indian=False,
+            max_allowed_date=date_cls(2026, 11, 27),
+            relevance_keywords=["nvda", "nvidia"],
+            default_source="Google News",
+        )
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][1]["url"], "https://reuters.com/nvda-ai-cluster")
+        self.assertEqual(parsed[0][1]["source"], "Reuters")
 
 
 if __name__ == "__main__":

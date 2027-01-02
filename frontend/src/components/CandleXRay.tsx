@@ -353,6 +353,11 @@ function WhatHappenedCard({
                   )
                 })}
               </div>
+            ) : catalyst.newsDegraded ? (
+              <div className="rounded-xl bg-amber-500/[0.08] border border-amber-400/25 px-3 py-2 text-[11px] text-amber-100/90 leading-relaxed">
+                News feed is temporarily slow or unreachable — showing corporate events and
+                market context instead.
+              </div>
             ) : (
               <p className="text-[11px] text-[#64748B] leading-relaxed">
                 No major news headlines matched {shortDateLabel} (±2 days).

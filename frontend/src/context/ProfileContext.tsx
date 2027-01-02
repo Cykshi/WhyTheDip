@@ -19,13 +19,13 @@ import {
   WALLET_STORAGE_KEY,
 } from '../storage/practiceWallet'
 import {
-  loadTestScores,
-  TEST_SCORES_STORAGE_KEY,
+  hydrateTestScoresPayload,
+  loadTestScoresSyncPayload,
+  type TestScoresSyncPayload,
 } from '../storage/testScores'
 import type { DisplayCurrencyMode, HighlightItem, PracticeWalletState } from '../types'
-import type { TestScoresMap } from '../storage/testScores'
 
-export const AUTH_TOKEN_STORAGE_KEY = 'whythedip_auth_token_v1'
+const LEGACY_AUTH_TOKEN_STORAGE_KEY = 'whythedip_auth_token_v1'
 export const CURRENCY_STORAGE_KEY = 'whythedip_currency_v1'
 export const PROFILE_HYDRATED_EVENT = 'whythedip:profile-hydrated'
 export const PROFILE_LOCAL_CHANGED_EVENT = 'whythedip:local-changed'
@@ -40,7 +40,7 @@ export interface ProfileUser {
 export interface ProfilePayload {
   highlights?: HighlightItem[]
   wallet?: Partial<PracticeWalletState>
-  testScores?: TestScoresMap
+  testScores?: TestScoresSyncPayload
   preferences?: {
     currency?: DisplayCurrencyMode
   }
@@ -71,22 +71,9 @@ export function notifyProfileDataChanged(): void {
   }
 }
 
-function readStoredToken(): string | null {
+function clearLegacyStoredToken(): void {
   try {
-    const raw = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)
-    return raw && raw.trim().length > 10 ? raw.trim() : null
-  } catch {
-    return null
-  }
-}
-
-function writeStoredToken(token: string | null): void {
-  try {
-    if (token) {
-      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token)
-    } else {
-      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY)
-    }
+    window.localStorage.removeItem(LEGACY_AUTH_TOKEN_STORAGE_KEY)
   } catch {
     // ignore
   }
@@ -106,7 +93,7 @@ function snapshotLocalState(): ProfilePayload {
   return {
     highlights: getHighlights(),
     wallet: loadPracticeWallet(),
-    testScores: loadTestScores(),
+    testScores: loadTestScoresSyncPayload(),
     preferences: {
       currency: readStoredCurrency(),
     },
@@ -143,10 +130,7 @@ function hydrateLocalFromProfile(data: ProfilePayload | undefined | null): void 
       window.localStorage.setItem(WALLET_STORAGE_KEY, JSON.stringify(merged))
     }
     if (data.testScores && typeof data.testScores === 'object') {
-      window.localStorage.setItem(
-        TEST_SCORES_STORAGE_KEY,
-        JSON.stringify(data.testScores),
-      )
+      hydrateTestScoresPayload(data.testScores as Record<string, unknown>)
     }
     if (data.preferences?.currency && typeof data.preferences.currency === 'string') {
       window.localStorage.setItem(
@@ -163,37 +147,27 @@ function hydrateLocalFromProfile(data: ProfilePayload | undefined | null): void 
 
 export function ProfileProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<ProfileUser | null>(null)
-  const [token, setToken] = useState<string | null>(() => readStoredToken())
-  const [initializing, setInitializing] = useState<boolean>(() => Boolean(readStoredToken()))
+  const [initializing, setInitializing] = useState<boolean>(true)
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle')
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null)
   const [modalOpen, setModalOpen] = useState<boolean>(false)
 
-  const tokenRef = useRef<string | null>(token)
-  tokenRef.current = token
   const userRef = useRef<ProfileUser | null>(user)
   userRef.current = user
   const hydratingRef = useRef<boolean>(false)
   const syncTimerRef = useRef<number | null>(null)
 
-  // Hydrate existing session on mount (if optional token exists)
+  // Clear any legacy Step 1 localStorage token once and quietly hydrate HttpOnly cookie session
   useEffect(() => {
-    const savedToken = readStoredToken()
-    if (!savedToken) {
-      setInitializing(false)
-      return
-    }
+    clearLegacyStoredToken()
 
     const controller = new AbortController()
     apiFetch(`${API_BASE}/api/profile/me`, {
-      headers: { Authorization: `Bearer ${savedToken}` },
       signal: controller.signal,
     })
       .then(async (res) => {
         if (res.status === 401 || res.status === 403) {
-          // Dead or expired token — fall back quietly to Guest Mode
-          writeStoredToken(null)
-          setToken(null)
+          // Not logged in or expired cookie — stay quietly in Guest Mode
           setUser(null)
           setSyncStatus('idle')
           return
@@ -212,14 +186,13 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
           hydratingRef.current = false
         }, 60)
         setUser(json.user)
-        setToken(savedToken)
         setSyncStatus('synced')
         setLastSyncedAt(json.data?.updatedAt ?? new Date().toISOString())
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === 'AbortError') return
         // Backend temporarily unreachable — stay calm and keep local data untouched
-        setSyncStatus('offline')
+        setSyncStatus('idle')
       })
       .finally(() => {
         setInitializing(false)
@@ -228,9 +201,8 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
     return () => controller.abort()
   }, [])
 
-  const pushSync = useCallback(async (overrideToken?: string) => {
-    const activeToken = overrideToken ?? tokenRef.current
-    if (!activeToken || !userRef.current) return
+  const pushSync = useCallback(async () => {
+    if (!userRef.current) return
 
     setSyncStatus('syncing')
     try {
@@ -238,14 +210,11 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeToken}`,
         },
         body: JSON.stringify(snapshotLocalState()),
       })
 
       if (res.status === 401) {
-        writeStoredToken(null)
-        setToken(null)
         setUser(null)
         setSyncStatus('idle')
         return
@@ -266,7 +235,7 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const handleLocalChange = () => {
       if (hydratingRef.current) return
-      if (!tokenRef.current || !userRef.current) return
+      if (!userRef.current) return
 
       setSyncStatus('syncing')
       if (syncTimerRef.current !== null) {
@@ -279,7 +248,7 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
     }
 
     const handleOnline = () => {
-      if (!tokenRef.current || !userRef.current) return
+      if (!userRef.current) return
       void pushSync()
     }
 
@@ -297,7 +266,6 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   const register = useCallback(async (username: string, password: string) => {
     const initialData = snapshotLocalState()
     const json = await apiRequestJson<{
-      token: string
       user: ProfileUser
       data: ProfilePayload
     }>(`${API_BASE}/api/profile/register`, {
@@ -309,8 +277,6 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
         initialData,
       }),
     })
-    writeStoredToken(json.token)
-    setToken(json.token)
     setUser(json.user)
     setSyncStatus('synced')
     setLastSyncedAt(json.data?.updatedAt ?? new Date().toISOString())
@@ -318,7 +284,6 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (username: string, password: string) => {
     const json = await apiRequestJson<{
-      token: string
       user: ProfileUser
       data: ProfilePayload
     }>(`${API_BASE}/api/profile/login`, {
@@ -329,8 +294,6 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
         password,
       }),
     })
-    writeStoredToken(json.token)
-    setToken(json.token)
     setUser(json.user)
     hydratingRef.current = true
     hydrateLocalFromProfile(json.data)
@@ -342,26 +305,20 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const logout = useCallback(async () => {
-    const activeToken = tokenRef.current
     if (syncTimerRef.current !== null) {
       window.clearTimeout(syncTimerRef.current)
       syncTimerRef.current = null
     }
-    writeStoredToken(null)
-    setToken(null)
     setUser(null)
     setSyncStatus('idle')
     setLastSyncedAt(null)
 
-    if (activeToken) {
-      try {
-        await apiFetch(`${API_BASE}/api/profile/logout`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${activeToken}` },
-        })
-      } catch {
-        // ignore network errors on logout
-      }
+    try {
+      await apiFetch(`${API_BASE}/api/profile/logout`, {
+        method: 'POST',
+      })
+    } catch {
+      // ignore network errors on logout
     }
   }, [])
 
@@ -375,13 +332,14 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
 
   const updatePassword = useCallback(
     async (currentPassword: string, newPassword: string) => {
-      const activeToken = tokenRef.current
-      if (!activeToken) throw new Error('You are not logged in.')
-      await apiRequestJson<{ ok: boolean }>(`${API_BASE}/api/profile/password`, {
+      if (!userRef.current) throw new Error('You are not logged in.')
+      await apiRequestJson<{
+        ok: boolean
+        updatedAt?: string
+      }>(`${API_BASE}/api/profile/password`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeToken}`,
         },
         body: JSON.stringify({ currentPassword, newPassword }),
       })
@@ -390,18 +348,14 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   )
 
   const deleteProfile = useCallback(async (password: string) => {
-    const activeToken = tokenRef.current
-    if (!activeToken) throw new Error('You are not logged in.')
+    if (!userRef.current) throw new Error('You are not logged in.')
     await apiRequestJson<{ ok: boolean }>(`${API_BASE}/api/profile/me`, {
       method: 'DELETE',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${activeToken}`,
       },
       body: JSON.stringify({ password }),
     })
-    writeStoredToken(null)
-    setToken(null)
     setUser(null)
     setSyncStatus('idle')
     setLastSyncedAt(null)

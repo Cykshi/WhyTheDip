@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import logging
+import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -31,9 +35,14 @@ from dossier import get_company_dossier  # noqa: E402
 from fx_rates import get_fx_rates  # noqa: E402
 from home_feed import get_batch_quotes, get_home_feed  # noqa: E402
 from learn_challenge import generate_learn_challenge  # noqa: E402
-from market_provider import CIRCUIT_BREAKERS, fetch_candles_reliable  # noqa: E402
+from market_provider import (  # noqa: E402
+    CIRCUIT_BREAKERS,
+    fetch_benchmark_points_reliable,
+    fetch_candles_reliable,
+)
 from news_feed import get_news_feed  # noqa: E402
 from profiles import (  # noqa: E402
+    SESSION_DAYS,
     ProfileError,
     change_password,
     delete_user_account,
@@ -49,9 +58,6 @@ from market_data import (  # noqa: E402
     VALID_INTERVALS,
     VALID_RANGES,
     DexRateLimitError,
-    fetch_benchmark_points,
-    fetch_candles,
-    fetch_candles_for_range,
     get_ttl_seconds_for_range,
     is_dex_symbol,
     is_indian_equity,
@@ -60,6 +66,29 @@ from market_data import (  # noqa: E402
     normalize_symbol,
     search_tickers,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _configure_logging() -> None:
+    """Configure stdlib logging once without duplicating Uvicorn handlers."""
+    level_name = (os.getenv("LOG_LEVEL") or "INFO").strip().upper()
+    level = getattr(logging, level_name, logging.INFO)
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        )
+    else:
+        root_logger.setLevel(level)
+    if level > logging.DEBUG:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        logging.getLogger("yfinance").setLevel(logging.WARNING)
+
+
+_configure_logging()
 
 
 @asynccontextmanager
@@ -77,42 +106,61 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-def _build_cors_config() -> dict[str, Any]:
-    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
-    if raw:
-        origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
-    else:
-        origins = [
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:4173",
-            "http://127.0.0.1:4173",
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "*",
-        ]
+DEFAULT_LOCAL_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+)
 
+
+def build_cors_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Build strict CORS middleware kwargs from CORS_ORIGINS (or legacy ALLOWED_ORIGINS)."""
+    env_map = os.environ if env is None else env
+    raw = (env_map.get("CORS_ORIGINS") or env_map.get("ALLOWED_ORIGINS") or "").strip()
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()] if raw else []
+    explicit_origins = [o for o in origins if o != "*"]
     has_wildcard = "*" in origins
-    if has_wildcard:
+    allow_wildcard = (env_map.get("ALLOW_WILDCARD_CORS") or "").strip() == "1"
+    custom_regex = (env_map.get("CORS_ORIGIN_REGEX") or "").strip()
+
+    if explicit_origins and not has_wildcard:
+        cfg: dict[str, Any] = {
+            "allow_origins": explicit_origins,
+            "allow_credentials": True,
+            "allow_methods": ["*"],
+            "allow_headers": ["Content-Type", "Authorization", "X-Requested-With"],
+            "expose_headers": ["Retry-After"],
+        }
+        if custom_regex:
+            cfg["allow_origin_regex"] = custom_regex
+        return cfg
+
+    if allow_wildcard and (has_wildcard or not explicit_origins):
         return {
             "allow_origins": ["*"],
             "allow_credentials": False,
             "allow_methods": ["*"],
-            "allow_headers": ["*"],
+            "allow_headers": ["Content-Type", "Authorization", "X-Requested-With"],
             "expose_headers": ["Retry-After"],
         }
 
-    return {
-        "allow_origins": origins,
-        "allow_origin_regex": r"^https://.*\.vercel\.app$",
+    # Strict local-dev default: explicit localhost origins, never wildcard or broad *.vercel.app regex
+    cfg = {
+        "allow_origins": list(DEFAULT_LOCAL_CORS_ORIGINS),
         "allow_credentials": True,
         "allow_methods": ["*"],
-        "allow_headers": ["*"],
+        "allow_headers": ["Content-Type", "Authorization", "X-Requested-With"],
         "expose_headers": ["Retry-After"],
     }
+    if custom_regex:
+        cfg["allow_origin_regex"] = custom_regex
+    return cfg
 
 
-app.add_middleware(CORSMiddleware, **_build_cors_config())
+app.add_middleware(CORSMiddleware, **build_cors_config())
 
 
 class WhatIfRequest(BaseModel):
@@ -189,13 +237,133 @@ def _raise_profile_http(exc: ProfileError) -> None:
     ) from exc
 
 
-def _extract_bearer_token(authorization: str | None) -> str:
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization header.")
-    parts = authorization.strip().split(" ", 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
-        raise HTTPException(status_code=401, detail="Invalid Authorization header.")
-    return parts[1].strip()
+SESSION_COOKIE_NAME = "whythedip_session"
+SESSION_COOKIE_PATH = "/api"
+CSRF_HEADER_NAME = "X-Requested-With"
+CSRF_HEADER_VALUE = "WhyTheDip"
+
+
+def _should_use_secure_cookie(
+    request: Request,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    env_map = os.environ if env is None else env
+    explicit = (env_map.get("COOKIE_SECURE") or "").strip().lower()
+    if explicit in ("1", "true", "yes"):
+        return True
+    if explicit in ("0", "false", "no"):
+        return False
+
+    if (env_map.get("TRUST_PROXY_HEADERS") or "").strip() == "1":
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        if xf_proto == "https":
+            return True
+    if request.url.scheme.lower() == "https":
+        return True
+    if (env_map.get("RENDER") or "").strip().lower() == "true":
+        return True
+    return False
+
+
+def _set_session_cookie(response: Response, raw_token: str, request: Request) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=raw_token,
+        max_age=SESSION_DAYS * 86400,
+        path=SESSION_COOKIE_PATH,
+        httponly=True,
+        samesite="lax",
+        secure=_should_use_secure_cookie(request),
+    )
+
+
+def _clear_session_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path=SESSION_COOKIE_PATH,
+        httponly=True,
+        samesite="lax",
+        secure=_should_use_secure_cookie(request),
+    )
+
+
+def _extract_session_token(
+    request: Request,
+    authorization: str | None,
+    *,
+    required: bool = True,
+) -> tuple[str, str]:
+    """Read HttpOnly session cookie first, falling back to Authorization: Bearer for non-browser clients."""
+    cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+    if cookie_token:
+        return cookie_token, "cookie"
+
+    if authorization:
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip(), "bearer"
+
+    if required:
+        raise HTTPException(status_code=401, detail="Not logged in.")
+    return "", "none"
+
+
+def _origin_from_referer(referer: str) -> str:
+    try:
+        parsed = urlparse(referer.strip())
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    except ValueError:
+        return ""
+    return ""
+
+
+def _require_csrf_protection(
+    request: Request,
+    auth_source: str,
+    *,
+    require_custom_header: bool,
+) -> None:
+    """Enforce Origin/Referer allowlisting and X-Requested-With on cookie-authenticated mutations."""
+    origin_hdr = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin_hdr:
+        referer_hdr = (request.headers.get("referer") or "").strip()
+        if referer_hdr:
+            origin_hdr = _origin_from_referer(referer_hdr)
+
+    if origin_hdr:
+        cors_cfg = build_cors_config()
+        allowed: set[str] = {
+            o.rstrip("/")
+            for o in (cors_cfg.get("allow_origins") or [])
+            if isinstance(o, str) and o != "*"
+        }
+        allowed.update(DEFAULT_LOCAL_CORS_ORIGINS)
+
+        host = (request.headers.get("host") or request.url.netloc or "").strip()
+        if host:
+            scheme = request.url.scheme.lower()
+            allowed.add(f"{scheme}://{host}".rstrip("/"))
+            if os.getenv("TRUST_PROXY_HEADERS", "").strip() == "1":
+                xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+                if xf_proto in ("http", "https"):
+                    allowed.add(f"{xf_proto}://{host}".rstrip("/"))
+
+        origin_ok = origin_hdr in allowed
+        regex = cors_cfg.get("allow_origin_regex")
+        if not origin_ok and isinstance(regex, str) and regex:
+            try:
+                origin_ok = bool(re.fullmatch(regex, origin_hdr))
+            except re.error:
+                origin_ok = False
+
+        if not origin_ok:
+            raise HTTPException(status_code=403, detail="Cross-site request blocked.")
+
+    if require_custom_header and auth_source == "cookie":
+        header_val = (request.headers.get(CSRF_HEADER_NAME) or "").strip()
+        if header_val != CSRF_HEADER_VALUE:
+            raise HTTPException(status_code=403, detail="Cross-site request blocked.")
 
 
 def _assemble_series_payload(
@@ -611,7 +779,7 @@ def api_benchmark(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        result = fetch_benchmark_points(
+        result = fetch_benchmark_points_reliable(
             symbol=symbol,
             interval=interval,
             benchmark_override=benchmark,
@@ -621,7 +789,16 @@ def api_benchmark(
             **result,
         }
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning(
+            "Benchmark fetch failed for symbol=%s interval=%s: %s",
+            symbol,
+            interval,
+            exc,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Benchmark comparison data is temporarily unavailable. Please try again shortly.",
+        ) from exc
 
 
 # ============================================================================
@@ -630,9 +807,14 @@ def api_benchmark(
 
 
 @app.post("/api/profile/register")
-def api_profile_register(body: ProfileRegisterRequest, request: Request) -> dict[str, Any]:
+def api_profile_register(
+    body: ProfileRegisterRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    _require_csrf_protection(request, "none", require_custom_header=False)
     try:
-        return register_user(
+        result = register_user(
             body.username,
             body.password,
             body.initialData,
@@ -640,35 +822,55 @@ def api_profile_register(body: ProfileRegisterRequest, request: Request) -> dict
         )
     except ProfileError as exc:
         _raise_profile_http(exc)
+    _set_session_cookie(response, result["token"], request)
+    return {
+        "user": result["user"],
+        "data": result["data"],
+    }
 
 
 @app.post("/api/profile/login")
-def api_profile_login(body: ProfileLoginRequest, request: Request) -> dict[str, Any]:
+def api_profile_login(
+    body: ProfileLoginRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    _require_csrf_protection(request, "none", require_custom_header=False)
     try:
-        return login_user(
+        result = login_user(
             body.username,
             body.password,
             client_ip=_get_client_ip(request),
         )
     except ProfileError as exc:
         _raise_profile_http(exc)
+    _set_session_cookie(response, result["token"], request)
+    return {
+        "user": result["user"],
+        "data": result["data"],
+    }
 
 
 @app.get("/api/profile/me")
-def api_profile_me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    token = _extract_bearer_token(authorization)
+def api_profile_me(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    token, _ = _extract_session_token(request, authorization, required=True)
     try:
         return get_profile_by_token(token)
     except ProfileError as exc:
         _raise_profile_http(exc)
 
 
-@app.put("/api/profile/sync")
+@app.api_route("/api/profile/sync", methods=["PUT", "POST"])
 def api_profile_sync(
     body: ProfileSyncRequest,
+    request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    token = _extract_bearer_token(authorization)
+    token, auth_source = _extract_session_token(request, authorization, required=True)
+    _require_csrf_protection(request, auth_source, require_custom_header=True)
     payload = body.model_dump(exclude_none=True)
     try:
         return sync_profile_data(token, payload)
@@ -679,34 +881,48 @@ def api_profile_sync(
 @app.post("/api/profile/password")
 def api_profile_password(
     body: ProfilePasswordRequest,
+    request: Request,
+    response: Response,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    token = _extract_bearer_token(authorization)
+    token, auth_source = _extract_session_token(request, authorization, required=True)
+    _require_csrf_protection(request, auth_source, require_custom_header=True)
     try:
-        return change_password(token, body.currentPassword, body.newPassword)
+        result = change_password(token, body.currentPassword, body.newPassword)
     except ProfileError as exc:
         _raise_profile_http(exc)
+    _set_session_cookie(response, result["token"], request)
+    return {
+        "ok": True,
+        "updatedAt": result["updatedAt"],
+    }
 
 
 @app.post("/api/profile/logout")
 def api_profile_logout(
+    request: Request,
+    response: Response,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    token = ""
-    if authorization:
-        parts = authorization.strip().split(" ", 1)
-        if len(parts) == 2 and parts[0].lower() == "bearer":
-            token = parts[1].strip()
-    return logout_session(token)
+    token, auth_source = _extract_session_token(request, authorization, required=False)
+    _require_csrf_protection(request, auth_source, require_custom_header=True)
+    logout_session(token)
+    _clear_session_cookie(response, request)
+    return {"ok": True}
 
 
 @app.delete("/api/profile/me")
 def api_profile_delete(
     body: ProfileDeleteRequest,
+    request: Request,
+    response: Response,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    token = _extract_bearer_token(authorization)
+    token, auth_source = _extract_session_token(request, authorization, required=True)
+    _require_csrf_protection(request, auth_source, require_custom_header=True)
     try:
-        return delete_user_account(token, body.password)
+        result = delete_user_account(token, body.password)
     except ProfileError as exc:
         _raise_profile_http(exc)
+    _clear_session_cookie(response, request)
+    return result

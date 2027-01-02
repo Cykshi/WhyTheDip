@@ -384,7 +384,7 @@ export function BoughtSharesSection({
         displayedHoldings.length === 0 ? (
           <div className="rounded-[18px] bg-white/[0.025] border border-white/[0.07] px-4 py-4 text-xs text-[#94A3B8] text-center">
             {activeTab === 'live'
-              ? 'No Live holdings right now. Open any chart and buy at Today’s Price to track real-time Play Money performance.'
+              ? 'No Live holdings right now. Open any chart and buy at the latest price to track Play Money performance.'
               : 'No Time-Machine picks yet. Click any past candle on a chart and track a Time-Machine experiment.'}
           </div>
         ) : (

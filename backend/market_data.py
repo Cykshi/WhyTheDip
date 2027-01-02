@@ -13,26 +13,30 @@ Zero API keys required.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Optional
 
+logger = logging.getLogger(__name__)
+
 import httpx
 import pandas as pd
 import yfinance as yf
 
 from cache import get_cached, get_namespace_cached, set_cached, set_namespace_cached
+from india_lag import (
+    SEBI_LAG_DAYS,
+    SEBI_LAG_NOTE,
+    apply_india_30d_lag,
+    is_india_symbol,
+)
 
 VALID_INTERVALS: tuple[str, ...] = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
 VALID_RANGES: tuple[str, ...] = ("1H", "4H", "1D", "1W", "1M", "1Y", "ALL")
 SHORT_INTRADAY_INTERVALS: tuple[str, ...] = ("1m", "5m", "15m", "30m")
-
-SEBI_LAG_DAYS = 30
-SEBI_LAG_NOTE = (
-    "30-day educational lag active (Historical Practice Mode for Indian equities)"
-)
 
 YFINANCE_LOOKBACK: dict[str, tuple[str, str]] = {
     "1m": ("5d", "1m"),
@@ -193,8 +197,7 @@ def is_crypto_symbol(symbol: str) -> bool:
 
 
 def is_indian_equity(symbol: str) -> bool:
-    upper = symbol.strip().upper()
-    return upper.endswith(".NS") or upper.endswith(".BO")
+    return is_india_symbol(symbol)
 
 
 def pretty_network(network: str) -> str:
@@ -271,7 +274,8 @@ def fetch_dexscreener_pair(network: str, pool_address: str) -> Optional[dict[str
             if resp.status_code != 200:
                 return None
             body = resp.json()
-    except Exception:
+    except Exception as exc:
+        logger.warning("market_data: dexscreener pair lookup failed for %s/%s: %s", chain_id, pair_address[:10], type(exc).__name__)
         return None
 
     pair = body.get("pair")
@@ -381,7 +385,8 @@ def _search_yfinance_quotes(query: str) -> list[dict[str, Any]]:
     try:
         search = yf.Search(query, max_results=6)
         quotes = getattr(search, "quotes", None) or []
-    except Exception:
+    except Exception as exc:
+        logger.warning("market_data: yfinance search failed for %r: %s", query, type(exc).__name__)
         return results
 
     allowed_types = {"EQUITY", "ETF", "INDEX", "CRYPTOCURRENCY", "MUTUALFUND"}
@@ -437,7 +442,8 @@ def _search_dexscreener_pools(query: str, limit: int = 3) -> list[dict[str, Any]
             if resp.status_code != 200:
                 return results
             body = resp.json()
-    except Exception:
+    except Exception as exc:
+        logger.warning("market_data: dexscreener search failed for %r: %s", query, type(exc).__name__)
         return results
 
     raw_pairs = body.get("pairs") or []
@@ -575,13 +581,13 @@ def search_tickers(query: str) -> list[dict[str, Any]]:
             if fut_yf in done:
                 try:
                     yf_matches = fut_yf.result(timeout=0.1)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("market_data: yfinance search future failed: %s", type(exc).__name__)
             if fut_dex in done:
                 try:
                     dex_matches = fut_dex.result(timeout=0.1)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("market_data: dexscreener search future failed: %s", type(exc).__name__)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -1006,8 +1012,8 @@ def _fetch_dex_candles_protected(
                     "lagNote": None,
                     "notice": f"DEX feed rate-limited — displaying Binance Spot {binance_sym} candles",
                 }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("market_data: DEX->Binance Spot fallback failed for %s: %s", binance_sym, type(exc).__name__)
             try:
                 fut_candles = _fetch_binance_klines_from_urls(
                     (BINANCE_FUTURES_ENDPOINT,), binance_sym, interval
@@ -1021,8 +1027,8 @@ def _fetch_dex_candles_protected(
                     "lagNote": None,
                     "notice": f"DEX feed rate-limited — displaying Binance Futures {binance_sym} candles",
                 }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("market_data: DEX->Binance Futures fallback failed for %s: %s", binance_sym, type(exc).__name__)
 
         # All fallbacks exhausted -> raise clean friendly HTTP 429 error
         raise DexRateLimitError(FRIENDLY_DEX_429_MSG)
@@ -1159,8 +1165,8 @@ def fetch_candles(symbol: str, interval: str) -> dict[str, Any]:
                 "lagNote": None,
                 "notice": None,
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("market_data: Binance Spot failed for %s: %s", binance_sym, type(exc).__name__)
 
         # 2b. Binance Futures (futures-only tokens like SKYAIUSDT)
         try:
@@ -1174,8 +1180,8 @@ def fetch_candles(symbol: str, interval: str) -> dict[str, Any]:
                 "lagNote": None,
                 "notice": None,
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("market_data: Binance Futures failed for %s: %s", binance_sym, type(exc).__name__)
 
         # 2c. DexScreener pool lookup -> protected DEX OHLCV fallback
         try:
@@ -1191,8 +1197,8 @@ def fetch_candles(symbol: str, interval: str) -> dict[str, Any]:
                     or f"Not listed on Binance Spot/Futures — loaded liquid DEX pool ({dex_res['meta']['displaySymbol']})."
                 )
                 return dex_res
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("market_data: crypto->DEX fallback failed for %s: %s", base_token, type(exc).__name__)
 
         # 2d. Final fallback to yfinance (-USD)
         candles = _fetch_yfinance_candles(norm_symbol, norm_interval)
@@ -1222,12 +1228,11 @@ def fetch_candles(symbol: str, interval: str) -> dict[str, Any]:
     candles = _fetch_yfinance_candles(norm_symbol, effective_interval)
 
     if is_lagged:
-        cutoff_ts = int(time.time()) - SEBI_LAG_DAYS * 86400
-        lagged_candles = [c for c in candles if int(c["time"]) <= cutoff_ts]
+        lagged_candles = apply_india_30d_lag(candles, norm_symbol)
         if not lagged_candles:
             effective_interval = "1d"
             candles = _fetch_yfinance_candles(norm_symbol, "1d")
-            lagged_candles = [c for c in candles if int(c["time"]) <= cutoff_ts]
+            lagged_candles = apply_india_30d_lag(candles, norm_symbol)
             notice = (
                 "No bars available older than 30 days for the requested interval. "
                 "Switched to 1D historical bars for SEBI 30-day practice compliance."
@@ -1307,12 +1312,11 @@ def fetch_benchmark_points(
     else:
         candles = _fetch_yfinance_candles(bench_sym, effective_interval)
         if apply_lag:
-            cutoff_ts = int(time.time()) - SEBI_LAG_DAYS * 86400
-            lagged = [c for c in candles if int(c["time"]) <= cutoff_ts]
+            lagged = apply_india_30d_lag(candles, bench_sym, force=True)
             if not lagged and effective_interval != "1d":
                 effective_interval = "1d"
                 candles = _fetch_yfinance_candles(bench_sym, "1d")
-                lagged = [c for c in candles if int(c["time"]) <= cutoff_ts]
+                lagged = apply_india_30d_lag(candles, bench_sym, force=True)
             candles = lagged
 
     # Normalize strictly ascending & deduplicated {time, close} points
@@ -1433,8 +1437,8 @@ def fetch_candles_for_range(symbol: str, range_key: str) -> dict[str, Any]:
                     "lagNote": None,
                     "notice": None,
                 }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("market_data: ALL-range Binance Spot failed for %s: %s", binance_sym, type(exc).__name__)
             try:
                 candles = _fetch_binance_klines_from_urls(
                     (BINANCE_FUTURES_ENDPOINT,), binance_sym, "1w", limit=1000
@@ -1449,8 +1453,8 @@ def fetch_candles_for_range(symbol: str, range_key: str) -> dict[str, Any]:
                     "lagNote": None,
                     "notice": None,
                 }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("market_data: ALL-range Binance Futures failed for %s: %s", binance_sym, type(exc).__name__)
             candles = _fetch_yfinance_candles(norm_symbol, "1w", period_override="max")
             return {
                 "candles": candles,
@@ -1468,8 +1472,7 @@ def fetch_candles_for_range(symbol: str, range_key: str) -> dict[str, Any]:
         candles = _fetch_yfinance_candles(norm_symbol, "1w", period_override="max")
         lag_note = SEBI_LAG_NOTE if is_in else None
         if is_in:
-            cutoff_ts = int(time.time()) - SEBI_LAG_DAYS * 86400
-            candles = [c for c in candles if int(c["time"]) <= cutoff_ts]
+            candles = apply_india_30d_lag(candles, norm_symbol)
         if not candles:
             raise ValueError(f"No historical candles available for '{norm_symbol}'.")
         return {
@@ -1544,6 +1547,5 @@ def fetch_daily_history_for_analysis(symbol: str, years: int = 3) -> tuple[list[
     period = "5y" if years >= 5 else "3y"
     candles = _fetch_yfinance_candles(norm_symbol, "1d", period_override=period)
     if is_indian_equity(norm_symbol):
-        cutoff_ts = int(time.time()) - SEBI_LAG_DAYS * 86400
-        candles = [c for c in candles if int(c["time"]) <= cutoff_ts]
+        candles = apply_india_30d_lag(candles, norm_symbol)
     return candles, detect_symbol_meta(norm_symbol)

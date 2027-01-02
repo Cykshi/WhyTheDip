@@ -11,6 +11,7 @@ direct Yahoo v8 chart JSON, optional Twelve Data / Finnhub, DexScreener, GeckoTe
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import random
@@ -18,25 +19,40 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional, TypeVar
 
 import httpx
 
-from market_data import (
-    BINANCE_FUTURES_ENDPOINT,
+logger = logging.getLogger(__name__)
+
+from cache import get_namespace_cached, set_namespace_cached
+from india_lag import (
+    INDIA_LAG_DAYS,
+    INDIA_VALUATION_LAG_NOTE,
     SEBI_LAG_DAYS,
     SEBI_LAG_NOTE,
+    apply_india_30d_lag,
+    get_india_30d_cutoff_date,
+    get_india_30d_cutoff_dt,
+    get_india_30d_cutoff_ts,
+    is_india_symbol,
+)
+from market_data import (
+    BINANCE_FUTURES_ENDPOINT,
+    SHORT_INTRADAY_INTERVALS,
     DexRateLimitError,
     detect_symbol_meta,
     fetch_candles as legacy_fetch_candles,
     fetch_candles_for_range as legacy_fetch_candles_for_range,
+    get_ttl_seconds_for_benchmark,
     is_crypto_symbol,
     is_dex_symbol,
     is_indian_equity,
     normalize_interval,
     normalize_range,
     normalize_symbol,
+    resolve_benchmark,
 )
 
 T = TypeVar("T")
@@ -338,20 +354,9 @@ def http_get_with_retry(
     raise RuntimeError("HTTP GET failed without response")
 
 
-def apply_india_30d_lag(
-    bars: list[dict[str, Any]],
-    symbol: str,
-    *,
-    now_utc: Optional[datetime] = None,
-) -> list[dict[str, Any]]:
-    """ONE central SEBI 30-day educational lag cutoff filter for Indian (.NS / .BO) equities."""
-    if not is_indian_equity(symbol):
-        return list(bars)
-    ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
-    if ref_now.tzinfo is None:
-        ref_now = ref_now.replace(tzinfo=timezone.utc)
-    cutoff_ts = int((ref_now - timedelta(days=SEBI_LAG_DAYS)).timestamp())
-    return [b for b in bars if int(b["time"]) <= cutoff_ts]
+# Central India 30-day lag helpers are imported and re-exported from india_lag.py:
+# INDIA_LAG_DAYS, is_india_symbol, get_india_30d_cutoff_dt, get_india_30d_cutoff_ts,
+# get_india_30d_cutoff_date, apply_india_30d_lag.
 
 
 def validate_ohlc_bars(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -759,8 +764,8 @@ def _fetch_crypto_waterfall(symbol: str, interval: str) -> dict[str, Any]:
             "lagNote": None,
             "notice": None,
         }
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("market_provider: binance_vision failed for %s: %s", symbol, type(exc).__name__)
 
     # 2. api.binance.com (spot, then futures fallback for futures-only tokens)
     try:
@@ -779,8 +784,8 @@ def _fetch_crypto_waterfall(symbol: str, interval: str) -> dict[str, Any]:
             "lagNote": None,
             "notice": None,
         }
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("market_provider: binance_com spot failed for %s: %s", symbol, type(exc).__name__)
 
     # 2b. Binance Futures for futures-only pairs (e.g. SKYAIUSDT)
     try:
@@ -799,8 +804,8 @@ def _fetch_crypto_waterfall(symbol: str, interval: str) -> dict[str, Any]:
             "lagNote": None,
             "notice": None,
         }
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("market_provider: binance_futures failed for %s: %s", symbol, type(exc).__name__)
 
     # 3. CoinGecko public OHLC fallback
     cg_bars = _fetch_coingecko_crypto_fallback(symbol, interval)
@@ -983,3 +988,61 @@ def fetch_candles_reliable(
         return _fetch_equity_waterfall(norm_symbol, norm_interval)
 
     return SINGLEFLIGHT.do(sf_key, _do_interval)
+
+
+def fetch_benchmark_points_reliable(
+    symbol: str,
+    interval: str,
+    benchmark_override: str | None = None,
+) -> dict[str, Any]:
+    """Fetch and cache benchmark {time, close} points via the circuit-broken provider waterfall."""
+    norm_interval = normalize_interval(interval)
+    bench_sym, bench_name, apply_lag = resolve_benchmark(symbol, benchmark_override)
+
+    effective_interval = (
+        "1h" if (apply_lag and norm_interval in SHORT_INTRADAY_INTERVALS) else norm_interval
+    )
+
+    cache_key = f"BENCH::{bench_sym}::lag={int(apply_lag)}::{effective_interval}"
+    ttl = get_ttl_seconds_for_benchmark(effective_interval)
+    cached = get_namespace_cached("candles", cache_key, ttl_seconds=ttl)
+    if cached is not None:
+        payload = dict(cached[0])
+        payload["cached"] = True
+        return payload
+
+    try:
+        fetched = fetch_candles_reliable(bench_sym, effective_interval)
+        candles = fetched["candles"]
+        if apply_lag:
+            lagged = apply_india_30d_lag(candles, bench_sym, force=True)
+            if not lagged and effective_interval != "1d":
+                effective_interval = "1d"
+                fetched = fetch_candles_reliable(bench_sym, "1d")
+                lagged = apply_india_30d_lag(fetched["candles"], bench_sym, force=True)
+            candles = lagged
+    except Exception:
+        stale = get_namespace_cached("candles", cache_key, ttl_seconds=ttl, allow_stale=True)
+        if stale is not None:
+            payload = dict(stale[0])
+            payload["cached"] = True
+            return payload
+        raise
+
+    dedup: dict[int, float] = {}
+    for c in candles:
+        ts = int(c["time"])
+        close_p = float(c["close"])
+        if close_p > 0:
+            dedup[ts] = round(close_p, 6)
+
+    points = [{"time": ts, "close": dedup[ts]} for ts in sorted(dedup.keys())]
+    payload = {
+        "benchmarkSymbol": bench_sym,
+        "benchmarkName": bench_name,
+        "interval": effective_interval,
+        "isLagged": apply_lag,
+        "points": points,
+    }
+    set_namespace_cached("candles", cache_key, payload)
+    return {**payload, "cached": False}

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useId, useMemo, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -39,7 +39,11 @@ import {
   type ModuleScoreRecord,
   type TestScoresMap,
 } from '../storage/testScores'
-import { EndlessChallenge } from './EndlessChallenge'
+import { ErrorBoundary, LazyPanelSkeleton } from './ErrorBoundary'
+
+const EndlessChallenge = lazy(() =>
+  import('./EndlessChallenge').then((m) => ({ default: m.EndlessChallenge })),
+)
 
 type ModuleId = QuizSet['id'] | McqSet['id']
 type ActiveArenaView = ModuleId | 'endless' | null
@@ -799,12 +803,23 @@ export function CaseArena({ onOpenLiveChart }: CaseArenaProps) {
    * ============================================================================ */
   if (activeModuleId === 'endless') {
     return (
-      <EndlessChallenge
-        stats={endlessStats}
-        onStatsChange={setEndlessStats}
-        onBackToHub={() => setActiveModuleId(null)}
-        onOpenLiveChart={onOpenLiveChart}
-      />
+      <ErrorBoundary label="Endless Real-Chart Challenge" minHeightClass="min-h-[420px]">
+        <Suspense
+          fallback={
+            <LazyPanelSkeleton
+              label="Loading Endless Real-Chart Challenge…"
+              heightClass="min-h-[420px]"
+            />
+          }
+        >
+          <EndlessChallenge
+            stats={endlessStats}
+            onStatsChange={setEndlessStats}
+            onBackToHub={() => setActiveModuleId(null)}
+            onOpenLiveChart={onOpenLiveChart}
+          />
+        </Suspense>
+      </ErrorBoundary>
     )
   }
 

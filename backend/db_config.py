@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import shutil
@@ -16,6 +17,8 @@ import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
 
 REPO_BACKEND_DIR = Path(__file__).resolve().parent
 LEGACY_PROFILES_DB_PATH = REPO_BACKEND_DIR / "profiles.db"
@@ -56,7 +59,7 @@ def resolve_data_dir(
             else:
                 try:
                     target = Path.home() / ".local" / "share" / "whythedip"
-                except Exception:
+                except (OSError, RuntimeError):
                     target = REPO_BACKEND_DIR / "data"
 
     if create:
@@ -149,11 +152,13 @@ def migrate_legacy_profiles_db_once() -> bool:
                 dst_conn.close()
                 src_conn.close()
             return True
-        except Exception:
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("db_config: SQLite backup copy failed, falling back to shutil.copy2: %s", type(exc).__name__)
             try:
                 shutil.copy2(src, dst)
                 return True
-            except Exception:
+            except OSError as copy_exc:
+                logger.warning("db_config: legacy profiles.db migration failed: %s", type(copy_exc).__name__)
                 return False
 
 
@@ -181,7 +186,8 @@ def _check_sqlite_wal(db_path: Path) -> dict[str, Any]:
             with open_sqlite(db_path, timeout=5.0) as conn:
                 mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
                 wal_enabled = mode == "wal"
-        except Exception:
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("db_config: WAL health check failed for %s: %s", db_path.name, type(exc).__name__)
             wal_enabled = False
     return {
         "file": db_path.name,

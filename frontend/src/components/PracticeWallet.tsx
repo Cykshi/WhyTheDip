@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
   Award,
   BookOpen,
   Calendar,
@@ -576,6 +577,14 @@ export function PracticeWallet({
         </div>
 
         {ticketError && <p className="text-xs text-rose-300">{ticketError}</p>}
+
+        {(String(assetType).toUpperCase() === 'DEX' ||
+          symbol.toUpperCase().startsWith('DEX:')) && (
+          <div className="rounded-xl bg-amber-500/[0.09] border border-amber-400/25 px-3 py-1.5 flex items-center gap-2 text-[11px] text-amber-200/95">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" strokeWidth={1.75} />
+            <span>High-risk DEX pool — simulated Play Money only</span>
+          </div>
+        )}
 
         <button
           type="button"
